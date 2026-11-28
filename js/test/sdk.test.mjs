@@ -485,6 +485,34 @@ describe("Client", () => {
     assert.equal(state.log.filter((l) => l.path === "/v1/volumes").length, 3);
   });
 
+  // Audit AG: 10-way creates against the 1/s machine bucket threw after 3 tries.
+  it("a burst of 429s is waited out, not counted as retries", async () => {
+    const c = new Client({ apiKey: "k", baseUrl, maxRetries: 2, retryBackoffMs: 5 });
+    state.failQueue = Array.from({ length: 6 }, () => ({ status: 429, body: { detail: "slow" } }));
+    const out = await c.request("POST", "/v1/machines", { name: "x" }, { idempotencyKey: "k-burst" });
+    assert.equal(out.id, "m-1");
+    assert.equal(state.log.filter((l) => l.path === "/v1/machines").length, 7);
+  });
+
+  it("the 429 wait is bounded, and off with maxRetries 0", async () => {
+    const c = new Client({ apiKey: "k", baseUrl, maxRetries: 2, retryBackoffMs: 5, rateLimitWaitMs: 0 });
+    state.failQueue = Array.from({ length: 6 }, () => ({ status: 429, body: { detail: "slow" } }));
+    await assert.rejects(
+      () => c.request("POST", "/v1/machines", { name: "x" }, { idempotencyKey: "k-bounded" }),
+      RateLimitError,
+    );
+    state.failQueue = [];
+    state.log = [];
+    const off = new Client({ apiKey: "k", baseUrl, maxRetries: 0 });
+    state.failQueue = [{ status: 429, body: { detail: "slow" } }];
+    await assert.rejects(
+      () => off.request("POST", "/v1/machines", { name: "x" }, { idempotencyKey: "k-off" }),
+      RateLimitError,
+    );
+    assert.equal(state.log.filter((l) => l.path === "/v1/machines").length, 1);
+    state.failQueue = [];
+  });
+
   it("retries POST only with Idempotency-Key", async () => {
     const c = new Client({ apiKey: "k", baseUrl, maxRetries: 2, retryBackoffMs: 5 });
     state.failNext = { status: 500, body: { detail: "boom" } };

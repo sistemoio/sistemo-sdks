@@ -153,7 +153,8 @@ class Client:
     The API key is read from ``api_key=`` or the ``SISTEMO_API_KEY`` env var.
     The base URL is ``base_url=`` or ``SISTEMO_BASE_URL`` (default production).
 
-    Retries (default max 3 attempts) only when replaying cannot start a
+    Retries (default max 3 attempts; a 429 is waited out after Retry-After for
+    up to ``rate_limit_wait`` seconds without using them up) only when replaying cannot start a
     second side effect: GET/HEAD/OPTIONS/DELETE, or POST/PUT/PATCH with an
     ``Idempotency-Key``. Connection failures and HTTP 408/429/5xx follow
     that same rule. Exec without an idempotency key is **not** retried
@@ -169,6 +170,7 @@ class Client:
         max_retries: int = 2,
         retry_backoff: float = 0.4,
         retry_max_backoff: float = 8.0,
+        rate_limit_wait: float = 60.0,
     ):
         self.api_key = api_key or os.environ.get("SISTEMO_API_KEY")
         if not self.api_key:
@@ -182,6 +184,9 @@ class Client:
         self.max_retries = max(0, max_retries)
         self.retry_backoff = retry_backoff
         self.retry_max_backoff = retry_max_backoff
+        #: How long a retry-safe call keeps waiting out 429s (after Retry-After)
+        #: before raising RateLimitError. 429s do not use up ``max_retries``.
+        self.rate_limit_wait = max(0.0, rate_limit_wait)
         self.last_request_id: str | None = None
 
     def request(
@@ -202,7 +207,6 @@ class Client:
         retries = self.max_retries if max_retries is None else max(0, max_retries)
         method_u = method.upper()
         _check_idempotency_key(idempotency_key)
-        last_err: BaseException | None = None
         hdrs = dict(headers or {})
         req_id = None
         for k, v in hdrs.items():
@@ -214,30 +218,50 @@ class Client:
             hdrs["X-Request-Id"] = req_id
         self.last_request_id = req_id
 
-        for attempt in range(retries + 1):
+        # ⚠ A 429 does not spend max_retries. It means "nothing was done, come
+        # back after Retry-After", and a burst (10 creates at once against the
+        # 1/s machine bucket) needs more than two tries to drain: with three
+        # attempts a third of such creates raised (audit AG, T1 67%). While
+        # retries are on at all, 429s are waited out for up to rate_limit_wait
+        # seconds, as close() already does.
+        attempt = 0
+        limited = 0
+        limit_deadline: float | None = None
+        while True:
             try:
                 return self._once(
                     method_u, path, body, headers=hdrs, idempotency_key=idempotency_key
                 )
             except APIError as e:
-                last_err = e
-                if attempt >= retries or not self._should_retry_http(
+                if retries == 0 or not self._should_retry_http(
                     method_u, e.status, idempotency_key
                 ):
                     raise
+                if e.status == 429:
+                    now = time.monotonic()
+                    if limit_deadline is None:
+                        limit_deadline = now + self.rate_limit_wait
+                    delay = retry_delay(
+                        min(limited, 4), self.retry_backoff, self.retry_max_backoff, e
+                    )
+                    if now + delay > limit_deadline:
+                        raise
+                    limited += 1
+                    time.sleep(delay)
+                    continue
+                if attempt >= retries:
+                    raise
                 self._sleep(attempt, e)
+                attempt += 1
             except SistemoError as e:
                 # connection / timeout / invalid JSON. Same safety rule as
                 # HTTP retries: a POST without Idempotency-Key must not replay.
-                last_err = e
                 if attempt >= retries or not self._retry_safe(
                     method_u, idempotency_key
                 ):
                     raise
                 self._sleep(attempt, None)
-
-        assert last_err is not None
-        raise last_err
+                attempt += 1
 
     def _once(
         self,

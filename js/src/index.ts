@@ -341,6 +341,12 @@ export interface ClientOptions {
   retryBackoffMs?: number;
   /** Cap on backoff in ms (default 8000). */
   retryMaxBackoffMs?: number;
+  /**
+   * How long a retry-safe call keeps waiting out 429s (after Retry-After)
+   * before throwing RateLimitError, in ms (default 60000). 429s do not use up
+   * `maxRetries`; with `maxRetries: 0` nothing is retried.
+   */
+  rateLimitWaitMs?: number;
 }
 
 export interface RequestOptions {
@@ -360,6 +366,7 @@ export class Client {
   private readonly maxRetries: number;
   private readonly retryBackoffMs: number;
   private readonly retryMaxBackoffMs: number;
+  private readonly rateLimitWaitMs: number;
 
   constructor(opts: ClientOptions = {}) {
     const g = globalThis as { process?: { env?: Record<string, string | undefined> } };
@@ -376,6 +383,7 @@ export class Client {
     this.maxRetries = opts.maxRetries ?? 2;
     this.retryBackoffMs = opts.retryBackoffMs ?? 400;
     this.retryMaxBackoffMs = opts.retryMaxBackoffMs ?? 8_000;
+    this.rateLimitWaitMs = Math.max(0, opts.rateLimitWaitMs ?? 60_000);
   }
 
   /**
@@ -395,7 +403,6 @@ export class Client {
     checkIdempotencyKey(opts.idempotencyKey);
     const retries = opts.maxRetries ?? this.maxRetries;
     const methodU = method.toUpperCase();
-    let lastErr: unknown;
     const headers = { ...(opts.headers ?? {}) };
     let reqId: string | undefined;
     for (const [k, v] of Object.entries(headers)) {
@@ -411,21 +418,38 @@ export class Client {
     this.lastRequestId = reqId;
     const next = { ...opts, headers };
 
-    for (let attempt = 0; attempt <= retries; attempt++) {
+    // ⚠ A 429 does not spend maxRetries. It means "nothing was done, come back
+    // after Retry-After", and a burst (10 creates at once against the 1/s
+    // machine bucket) needs more than two tries to drain: with three attempts a
+    // third of such creates threw (audit AG, T1 67%). While retries are on at
+    // all, 429s are waited out for up to rateLimitWaitMs, as close() already does.
+    let attempt = 0;
+    let limited = 0;
+    let limitDeadline: number | undefined;
+    for (;;) {
       try {
         return await this.once<T>(methodU, path, body, next);
       } catch (e) {
-        lastErr = e;
-        const can =
-          attempt < retries &&
+        const safe =
+          retries > 0 &&
           (e instanceof APIError
             ? this.shouldRetryHttp(methodU, e.status, opts.idempotencyKey)
             : e instanceof SistemoError && this.retrySafe(methodU, opts.idempotencyKey));
-        if (!can) throw e;
+        if (!safe) throw e;
+        if (e instanceof APIError && e.status === 429) {
+          const now = monotonicMs();
+          limitDeadline ??= now + this.rateLimitWaitMs;
+          const delay = this.retryDelayFor(Math.min(limited, 4), e);
+          if (now + delay > limitDeadline) throw e;
+          limited++;
+          await sleep(delay);
+          continue;
+        }
+        if (attempt >= retries) throw e;
         await this.backoff(attempt, e instanceof APIError ? e : undefined);
+        attempt++;
       }
     }
-    throw lastErr;
   }
 
   private async once<T>(

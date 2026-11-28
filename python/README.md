@@ -307,6 +307,7 @@ a `400`, never a silent override. Every bind and unbind is in the Activity feed
 
 ### 0.2.6
 
+- A `429` no longer uses up `max_retries`. A call that is safe to retry (a create, a GET, a DELETE, a POST with an idempotency key) waits out rate limits after `Retry-After` for up to `rate_limit_wait=` (seconds, default 60), so a burst of creates (say 10 at once against the 1/s machine limit) completes instead of raising after three tries. `max_retries=0` still disables every retry.
 - Security: every id you pass (machine, volume, snapshot, exec) is sent as one URL path segment. Before, an id was put into the path as it was, so a `?` or `#` in an id taken from untrusted input cut the path short and changed the request. `""`, `.` and `..` now raise `InvalidArgumentError`. Upgrade if your code passes ids that come from your own users.
 
 ### 0.2.5
