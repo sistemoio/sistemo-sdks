@@ -305,6 +305,10 @@ a `400`, never a silent override. Every bind and unbind is in the Activity feed
 
 ## Changelog
 
+### 0.2.6
+
+- Security: every id you pass (machine, volume, snapshot, exec) is sent as one URL path segment. Before, an id was put into the path as it was, so a `?` or `#` in an id taken from untrusted input cut the path short and changed the request. `""`, `.` and `..` now raise `InvalidArgumentError`. Upgrade if your code passes ids that come from your own users.
+
 ### 0.2.5
 
 - `start()` with an `exec_id` that is already in use raises `APIError` 409 `exec_id_in_use`. It returned the earlier job instead, so the new command silently never ran.

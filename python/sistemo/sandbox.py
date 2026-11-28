@@ -8,7 +8,7 @@ import warnings
 from dataclasses import dataclass
 from typing import Iterator
 
-from ._client import _RETRY_STATUSES, Client, Page, _check_idempotency_key, _qs, retry_delay
+from ._client import _RETRY_STATUSES, Client, Page, _check_idempotency_key, _qs, _seg, retry_delay
 from .errors import (
     APIError,
     ExecStartUnconfirmed,
@@ -181,7 +181,7 @@ class Sandbox:
         if not machine_id:
             raise SistemoError("machine id is required")
         c = client or Client(api_key=api_key, base_url=base_url)
-        rec = c.request("GET", f"/v1/machines/{machine_id}")
+        rec = c.request("GET", f"/v1/machines/{_seg(machine_id)}")
         mid = rec.get("id") if isinstance(rec, dict) else None
         if not mid:
             raise APIError(
@@ -282,7 +282,7 @@ class Sandbox:
         try:
             rec = self._client.request(
                 "POST",
-                f"/v1/machines/{self.id}/execs",
+                f"/v1/machines/{_seg(self.id)}/execs",
                 body,
                 max_retries=0,
             )
@@ -319,7 +319,7 @@ class Sandbox:
         while True:
             try:
                 rec = self._client.request(
-                    "GET", f"/v1/machines/{self.id}/execs/{eid}"
+                    "GET", f"/v1/machines/{_seg(self.id)}/execs/{_seg(eid)}"
                 )
             except NotFoundError:
                 remaining = deadline - time.monotonic()
@@ -339,7 +339,7 @@ class Sandbox:
 
     def job(self, exec_id: str) -> Job:
         """Re-attach to a job by id — after a crash, or after an unconfirmed start."""
-        rec = self._client.request("GET", f"/v1/machines/{self.id}/execs/{exec_id}")
+        rec = self._client.request("GET", f"/v1/machines/{_seg(self.id)}/execs/{_seg(exec_id)}")
         return Job(self, rec)
 
     def jobs(self, limit: int = 100, *, cursor: str | None = None) -> Page:
@@ -352,7 +352,7 @@ class Sandbox:
         """
         out = self._client.request(
             "GET",
-            _qs(f"/v1/machines/{self.id}/execs", limit=limit, cursor=cursor),
+            _qs(f"/v1/machines/{_seg(self.id)}/execs", limit=limit, cursor=cursor),
         )
         return Page(
             [Job(self, r) for r in (out.get("execs") or [])],
@@ -412,7 +412,7 @@ class Sandbox:
         # ⚠ An Idempotency-Key only so the client may retry: the server ignores
         # it on this route, and re-sending a whole-list replace is harmless.
         self._apply_machine(
-            self._client.request("POST", f"/v1/machines/{self.id}/network", body,
+            self._client.request("POST", f"/v1/machines/{_seg(self.id)}/network", body,
                                  idempotency_key=str(uuid.uuid4()))
         )
         return self
@@ -426,12 +426,12 @@ class Sandbox:
         or stopped machine. ``action`` filters to ``"allowed"`` or ``"blocked"``.
         """
         return self._client.request(
-            "GET", _qs(f"/v1/machines/{self.id}/egress/activity", action=action, limit=limit)
+            "GET", _qs(f"/v1/machines/{_seg(self.id)}/egress/activity", action=action, limit=limit)
         )
 
     def refresh(self) -> "Sandbox":
         """Re-read this machine (``GET /v1/machines/{id}``)."""
-        self._apply_machine(self._client.request("GET", f"/v1/machines/{self.id}"))
+        self._apply_machine(self._client.request("GET", f"/v1/machines/{_seg(self.id)}"))
         return self
 
     def stop(self) -> "Sandbox":
@@ -440,7 +440,7 @@ class Sandbox:
         Attaching or detaching a volume requires the machine to be stopped.
         """
         self._apply_machine(
-            self._client.request("POST", f"/v1/machines/{self.id}/stop")
+            self._client.request("POST", f"/v1/machines/{_seg(self.id)}/stop")
         )
         return self
 
@@ -451,7 +451,7 @@ class Sandbox:
         the guest. ``boot()`` starts the machine itself, after :meth:`stop`.
         """
         self._apply_machine(
-            self._client.request("POST", f"/v1/machines/{self.id}/start")
+            self._client.request("POST", f"/v1/machines/{_seg(self.id)}/start")
         )
         return self
 
@@ -496,7 +496,7 @@ class Sandbox:
     def create_snapshot(self, name: str) -> dict:
         """Snapshot this machine's root volume (``POST /v1/machines/{id}/snapshots``)."""
         return self._client.request(
-            "POST", f"/v1/machines/{self.id}/snapshots", {"name": name}
+            "POST", f"/v1/machines/{_seg(self.id)}/snapshots", {"name": name}
         )
 
     def list_snapshots(
@@ -505,7 +505,7 @@ class Sandbox:
         """List this machine's snapshots. Same paging contract as :meth:`Client.list_snapshots`."""
         out = self._client.request(
             "GET",
-            _qs(f"/v1/machines/{self.id}/snapshots", cursor=cursor, limit=limit),
+            _qs(f"/v1/machines/{_seg(self.id)}/snapshots", cursor=cursor, limit=limit),
         )
         return Page(out.get("snapshots") or [], out.get("next_cursor"))
 
@@ -533,7 +533,7 @@ class Sandbox:
         ``close()`` sits in ``finally`` blocks that nobody wraps in a retry.
         """
         query = "?preserve_storage=true" if preserve_storage else ""
-        path = f"/v1/machines/{self.id}{query}"
+        path = f"/v1/machines/{_seg(self.id)}{query}"
         deadline = _monotonic() + (CLOSE_TIMEOUT if timeout is None else max(0.0, timeout))
         attempt = 0
         while True:
@@ -624,7 +624,7 @@ class _Secrets:
 
     def _set(self, bind: list[str], unbind: list[str]) -> list[str]:
         rec = self._sb._client.request(
-            "POST", f"/v1/machines/{self._sb.id}/secrets", {"bind": bind, "unbind": unbind}
+            "POST", f"/v1/machines/{_seg(self._sb.id)}/secrets", {"bind": bind, "unbind": unbind}
         )
         self._sb._apply_machine(rec)
         return self.names

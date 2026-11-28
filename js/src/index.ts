@@ -17,7 +17,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the production WAF (Cloudflare) blocks generic
 // library UAs with a 403. Browsers ignore attempts to set User-Agent and send
 // their own (which the WAF allows), so this is a no-op there.
-const USER_AGENT = "@sistemo/sdk/0.2.5";
+const USER_AGENT = "@sistemo/sdk/0.2.6";
 
 /**
  * After a POST /execs whose ACK was lost, GET of the minted id retries 404
@@ -34,6 +34,23 @@ export const startLookup = { ms: 3000, intervalMs: 200 };
 const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 export class SistemoError extends Error {}
+
+/**
+ * One URL path segment for an id the caller passed in.
+ *
+ * An id is interpolated into a path like `/v1/volumes/${id}`. Unencoded, an id
+ * of "../machines/<uuid>" or "x?y#z" changes which route the request reaches —
+ * fetch resolves ".." before sending. encodeURIComponent keeps "/", "?" and "#"
+ * inside the segment; ".", ".." and "" are refused because encoding leaves them
+ * meaningful.
+ */
+export function seg(value: string): string {
+  const text = String(value);
+  if (text === "" || text === "." || text === "..") {
+    throw new SistemoError(`invalid id: ${JSON.stringify(text)}`);
+  }
+  return encodeURIComponent(text);
+}
 
 export class APIError extends SistemoError {
   readonly status: number;
@@ -583,7 +600,7 @@ export class Client {
   attachVolume(machineId: string, volumeId: string): Promise<{ status: string }> {
     return this.request(
       "POST",
-      `/v1/machines/${machineId}/volume/attach`,
+      `/v1/machines/${seg(machineId)}/volume/attach`,
       { volume_id: volumeId },
       { idempotencyKey: newIdempotencyKey() },
     );
@@ -596,7 +613,7 @@ export class Client {
   detachVolume(machineId: string, volumeId: string): Promise<{ status: string }> {
     return this.request(
       "POST",
-      `/v1/machines/${machineId}/volume/detach`,
+      `/v1/machines/${seg(machineId)}/volume/detach`,
       { volume_id: volumeId },
       { idempotencyKey: newIdempotencyKey() },
     );
@@ -604,7 +621,7 @@ export class Client {
 
   /** Delete a detached volume. */
   deleteVolume(volumeId: string): Promise<{ status: string }> {
-    return this.request("DELETE", `/v1/volumes/${volumeId}`);
+    return this.request("DELETE", `/v1/volumes/${seg(volumeId)}`);
   }
 
   /**
@@ -659,12 +676,12 @@ export class Client {
 
   /** Roll a volume back to this snapshot (`POST /v1/snapshots/{id}/restore`). */
   restoreSnapshot(snapshotId: string): Promise<Snapshot> {
-    return this.request("POST", `/v1/snapshots/${snapshotId}/restore`);
+    return this.request("POST", `/v1/snapshots/${seg(snapshotId)}/restore`);
   }
 
   /** Delete a snapshot (`DELETE /v1/snapshots/{id}`). */
   deleteSnapshot(snapshotId: string): Promise<{ status: string }> {
-    return this.request("DELETE", `/v1/snapshots/${snapshotId}`);
+    return this.request("DELETE", `/v1/snapshots/${seg(snapshotId)}`);
   }
 }
 
@@ -905,7 +922,7 @@ export class Sandbox {
     this.rootVolumeId = rootVolumeId;
     this.secrets = new SandboxSecrets(async (bind, unbind) => {
       this.applyMachine(
-        await this.client.request<MachineRecord>("POST", `/v1/machines/${this.id}/secrets`, { bind, unbind }),
+        await this.client.request<MachineRecord>("POST", `/v1/machines/${seg(this.id)}/secrets`, { bind, unbind }),
       );
     });
   }
@@ -962,7 +979,7 @@ export class Sandbox {
       throw new SistemoError("machine id is required");
     }
     const client = opts.client ?? new Client(opts);
-    const machine = await client.request<MachineRecord>("GET", `/v1/machines/${id}`);
+    const machine = await client.request<MachineRecord>("GET", `/v1/machines/${seg(id)}`);
     if (!machine?.id) {
       throw new APIError(
         502,
@@ -1062,7 +1079,7 @@ export class Sandbox {
     try {
       const rec = await this.client.request<JobRecord>(
         "POST",
-        `/v1/machines/${this.id}/execs`,
+        `/v1/machines/${seg(this.id)}/execs`,
         body,
         { maxRetries: 0 },
       );
@@ -1096,7 +1113,7 @@ export class Sandbox {
       try {
         const rec = await this.client.request<JobRecord>(
           "GET",
-          `/v1/machines/${this.id}/execs/${execId}`,
+          `/v1/machines/${seg(this.id)}/execs/${seg(execId)}`,
         );
         return new Job(this.client, this.id, rec);
       } catch (inner) {
@@ -1121,7 +1138,7 @@ export class Sandbox {
   async job(execId: string): Promise<Job> {
     const rec = await this.client.request<JobRecord>(
       "GET",
-      `/v1/machines/${this.id}/execs/${execId}`,
+      `/v1/machines/${seg(this.id)}/execs/${seg(execId)}`,
     );
     return new Job(this.client, this.id, rec);
   }
@@ -1136,7 +1153,7 @@ export class Sandbox {
   async jobs(limit = 100, opts?: { cursor?: string }): Promise<JobPage> {
     const out = await this.client.request<{ execs?: JobRecord[] | null; next_cursor?: string | null }>(
       "GET",
-      withQuery(`/v1/machines/${this.id}/execs`, { cursor: opts?.cursor, limit }),
+      withQuery(`/v1/machines/${seg(this.id)}/execs`, { cursor: opts?.cursor, limit }),
     );
     const jobs = (out.execs ?? []).map((r) => new Job(this.client, this.id, r)) as JobPage;
     jobs.nextCursor = out.next_cursor ?? null;
@@ -1171,7 +1188,7 @@ export class Sandbox {
    */
   async close(preserveStorage = false, opts: { timeoutMs?: number } = {}): Promise<void> {
     const q = preserveStorage ? "?preserve_storage=true" : "";
-    const path = `/v1/machines/${this.id}${q}`;
+    const path = `/v1/machines/${seg(this.id)}${q}`;
     const deadline = monotonicMs() + Math.max(0, opts.timeoutMs ?? CLOSE_TIMEOUT_MS);
     for (let attempt = 0; ; attempt++) {
       let apiErr: APIError | undefined;
@@ -1236,7 +1253,7 @@ export class Sandbox {
     this.applyMachine(
       await this.client.request<MachineRecord>(
         "POST",
-        `/v1/machines/${this.id}/network`,
+        `/v1/machines/${seg(this.id)}/network`,
         { network, allow: [...allow] },
         { idempotencyKey: newIdempotencyKey() },
       ),
@@ -1256,7 +1273,7 @@ export class Sandbox {
     const qs = q.toString();
     return this.client.request<EgressLog>(
       "GET",
-      `/v1/machines/${this.id}/egress/activity${qs ? `?${qs}` : ""}`,
+      `/v1/machines/${seg(this.id)}/egress/activity${qs ? `?${qs}` : ""}`,
     );
   }
 
@@ -1265,7 +1282,7 @@ export class Sandbox {
     this.applyMachine(
       await this.client.request<{ state?: string; root_volume_id?: string }>(
         "GET",
-        `/v1/machines/${this.id}`,
+        `/v1/machines/${seg(this.id)}`,
       ),
     );
     return this;
@@ -1278,7 +1295,7 @@ export class Sandbox {
    */
   async stop(): Promise<this> {
     this.applyMachine(
-      await this.client.request<{ state?: string }>("POST", `/v1/machines/${this.id}/stop`),
+      await this.client.request<{ state?: string }>("POST", `/v1/machines/${seg(this.id)}/stop`),
     );
     return this;
   }
@@ -1291,7 +1308,7 @@ export class Sandbox {
    */
   async boot(): Promise<this> {
     this.applyMachine(
-      await this.client.request<{ state?: string }>("POST", `/v1/machines/${this.id}/start`),
+      await this.client.request<{ state?: string }>("POST", `/v1/machines/${seg(this.id)}/start`),
     );
     return this;
   }
@@ -1336,7 +1353,7 @@ export class Sandbox {
 
   /** Snapshot this machine's root volume (`POST /v1/machines/{id}/snapshots`). */
   createSnapshot(name: string): Promise<Snapshot> {
-    return this.client.request("POST", `/v1/machines/${this.id}/snapshots`, { name });
+    return this.client.request("POST", `/v1/machines/${seg(this.id)}/snapshots`, { name });
   }
 
   /** List this machine's snapshots. Same paging contract as {@link Client.listSnapshots}. */
@@ -1346,7 +1363,7 @@ export class Sandbox {
   }> {
     const out = await this.client.request<{ snapshots?: Snapshot[] | null; next_cursor?: string | null }>(
       "GET",
-      withQuery(`/v1/machines/${this.id}/snapshots`, opts),
+      withQuery(`/v1/machines/${seg(this.id)}/snapshots`, opts),
     );
     return { snapshots: out.snapshots ?? [], nextCursor: out.next_cursor ?? null };
   }
@@ -1475,7 +1492,7 @@ export class Job {
       return this.apply(
         await this.client.request<JobRecord>(
           "GET",
-          `/v1/machines/${this.sandboxId}/execs/${this.id}`,
+          `/v1/machines/${seg(this.sandboxId)}/execs/${seg(this.id)}`,
         ),
       );
     } catch (e) {
@@ -1535,7 +1552,7 @@ export class Job {
       return this.apply(
         await this.client.request<JobRecord>(
           "DELETE",
-          `/v1/machines/${this.sandboxId}/execs/${this.id}`,
+          `/v1/machines/${seg(this.sandboxId)}/execs/${seg(this.id)}`,
         ),
       );
     } catch (e) {
@@ -1567,7 +1584,7 @@ export class Job {
           eof?: boolean;
         }>(
           "GET",
-          `/v1/machines/${this.sandboxId}/execs/${this.id}/output` +
+          `/v1/machines/${seg(this.sandboxId)}/execs/${seg(this.id)}/output` +
             `?stream=${which}&offset=${offset}&limit=${limit}`,
         );
       } catch (e) {
@@ -1629,7 +1646,7 @@ export class Job {
       try {
         page = await this.client.request<{ next_offset?: number; data?: string }>(
           "GET",
-          `/v1/machines/${this.sandboxId}/execs/${this.id}/output` +
+          `/v1/machines/${seg(this.sandboxId)}/execs/${seg(this.id)}/output` +
             `?stream=${which}&offset=${offset}&limit=65536`,
         );
       } catch (e) {

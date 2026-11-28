@@ -313,6 +313,10 @@ a `400`, never a silent override. Every bind and unbind is in the Activity feed
 
 ## Changelog
 
+### 0.2.6
+
+- Security: every id you pass (machine, volume, snapshot, exec) is sent as one URL path segment. Before, an id such as `../machines/<id>` or `x?y#z` was put into the path as it was, and `fetch` resolves `..` — so an id taken from untrusted input could make a call such as `deleteVolume()` reach a different route with your API key. `""`, `.` and `..` now throw `SistemoError`. Upgrade if your code passes ids that come from your own users.
+
 ### 0.2.5
 
 - `start()` with an `execId` that is already in use throws `APIError` 409 `exec_id_in_use`. It returned the earlier job instead, so the new command silently never ran.

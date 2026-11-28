@@ -19,6 +19,21 @@ from typing import Any, Iterator, Mapping
 from ._version import __version__
 from .errors import APIError, InvalidArgumentError, SistemoError, api_error
 
+def _seg(value: object) -> str:
+    """One URL path segment for an id the caller passed in.
+
+    An id is interpolated into a path like ``/v1/volumes/{id}``. Unencoded, an
+    id of ``"../machines/<uuid>"`` or ``"x?y#z"`` would change which route the
+    request reaches (some HTTP stacks resolve ``..`` before sending). Every
+    character outside the unreserved set is percent-encoded, and ``.``, ``..``
+    and the empty string — which encoding leaves meaningful — are refused.
+    """
+    text = str(value)
+    if text in ("", ".", ".."):
+        raise InvalidArgumentError(f"invalid id: {text!r}")
+    return urllib.parse.quote(text, safe="")
+
+
 # Honour Retry-After, but never sleep more than a minute on a single retry.
 _RETRY_AFTER_CAP = 60.0
 
@@ -380,7 +395,7 @@ class Client:
         """Attach a volume (root or data) to a STOPPED machine."""
         return self.request(
             "POST",
-            f"/v1/machines/{machine_id}/volume/attach",
+            f"/v1/machines/{_seg(machine_id)}/volume/attach",
             {"volume_id": volume_id},
             idempotency_key=str(uuid.uuid4()),
         )
@@ -390,14 +405,14 @@ class Client:
         is preserved and can be re-attached or booted onto a new sandbox."""
         return self.request(
             "POST",
-            f"/v1/machines/{machine_id}/volume/detach",
+            f"/v1/machines/{_seg(machine_id)}/volume/detach",
             {"volume_id": volume_id},
             idempotency_key=str(uuid.uuid4()),
         )
 
     def delete_volume(self, volume_id: str) -> dict:
         """Delete a detached volume."""
-        return self.request("DELETE", f"/v1/volumes/{volume_id}")
+        return self.request("DELETE", f"/v1/volumes/{_seg(volume_id)}")
 
     def list_secrets(self) -> list:
         """The account's secrets — names, custody, hosts and how many machines
@@ -436,11 +451,11 @@ class Client:
 
     def restore_snapshot(self, snapshot_id: str) -> dict:
         """Roll a volume back to this snapshot (``POST /v1/snapshots/{id}/restore``)."""
-        return self.request("POST", f"/v1/snapshots/{snapshot_id}/restore")
+        return self.request("POST", f"/v1/snapshots/{_seg(snapshot_id)}/restore")
 
     def delete_snapshot(self, snapshot_id: str) -> dict:
         """Delete a snapshot (``DELETE /v1/snapshots/{id}``)."""
-        return self.request("DELETE", f"/v1/snapshots/{snapshot_id}")
+        return self.request("DELETE", f"/v1/snapshots/{_seg(snapshot_id)}")
 
 
 # The API refuses an Idempotency-Key over 255 printable ASCII characters. A
