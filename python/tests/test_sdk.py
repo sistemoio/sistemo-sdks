@@ -716,6 +716,31 @@ class SDKTest(unittest.TestCase):
         # 2 failures + 1 success
         self.assertEqual(sum(1 for x in _MockAPI.log if x["path"] == "/v1/volumes"), 3)
 
+    def test_a_burst_of_429s_is_waited_out_not_counted_as_retries(self) -> None:
+        """Audit AG: 10-way creates against the 1/s machine bucket raised after
+        3 tries. 429s now wait (Retry-After) for up to rate_limit_wait seconds."""
+        c = Client(api_key="k", base_url=self.base, max_retries=2, retry_backoff=0.01)
+        _MockAPI.fail_queue = [{"status": 429, "body": {"detail": "slow down"}}] * 6
+        c.request("POST", "/v1/machines", {"name": "x"}, idempotency_key="k-burst")
+        self.assertEqual(sum(1 for x in _MockAPI.log if x["path"] == "/v1/machines"), 7)
+
+    def test_429_wait_is_bounded_and_off_with_retries_off(self) -> None:
+        from sistemo.errors import RateLimitError
+
+        c = Client(api_key="k", base_url=self.base, max_retries=2, retry_backoff=0.01,
+                   rate_limit_wait=0)
+        _MockAPI.fail_queue = [{"status": 429, "body": {"detail": "slow down"}}] * 6
+        with self.assertRaises(RateLimitError):
+            c.request("POST", "/v1/machines", {"name": "x"}, idempotency_key="k-bounded")
+        _MockAPI.fail_queue = []
+        _MockAPI.log.clear()
+        off = Client(api_key="k", base_url=self.base, max_retries=0)
+        _MockAPI.fail_queue = [{"status": 429, "body": {"detail": "slow down"}}]
+        with self.assertRaises(RateLimitError):
+            off.request("POST", "/v1/machines", {"name": "x"}, idempotency_key="k-off")
+        self.assertEqual(sum(1 for x in _MockAPI.log if x["path"] == "/v1/machines"), 1)
+        _MockAPI.fail_queue = []
+
     def test_retry_post_only_with_idempotency_key(self) -> None:
         c = Client(api_key="k", base_url=self.base, max_retries=2, retry_backoff=0.01)
         # POST without key: 500 is NOT retried

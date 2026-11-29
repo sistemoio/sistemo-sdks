@@ -1,6 +1,6 @@
 {
   "name": "@sistemo/sdk",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Run AI agents and untrusted code in real isolated microVMs.",
   "license": "Apache-2.0",
   "author": "Sistemo",
@@ -26,7 +26,7 @@
   "scripts": {
     "build": "npm run clean && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test test/sdk.test.mjs test/async-exec.test.mjs test/close.test.mjs",
+    "test": "npm run build && node --test test/sdk.test.mjs test/async-exec.test.mjs test/close.test.mjs test/paths.test.mjs",
     "prepublishOnly": "npm run build && npm test",
     "clean": "rm -rf dist"
   },
@@ -46,10 +46,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sistemo0/sistemo-sdk.git",
+    "url": "git+https://github.com/sistemoio/sistemo-sdk.git",
     "directory": "js"
   },
   "bugs": {
-    "url": "https://github.com/sistemo0/sistemo-sdk/issues"
+    "url": "https://github.com/sistemoio/sistemo-sdk/issues"
   }
 }

@@ -313,6 +313,11 @@ a `400`, never a silent override. Every bind and unbind is in the Activity feed
 
 ## Changelog
 
+### 0.2.6
+
+- A `429` no longer uses up `maxRetries`. A call that is safe to retry (a create, a GET, a DELETE, a POST with an idempotency key) waits out rate limits after `Retry-After` for up to `rateLimitWaitMs` (default 60000), so a burst of creates (say 10 at once against the 1/s machine limit) completes instead of raising after three tries. `maxRetries=0` still disables every retry.
+- Security: every id you pass (machine, volume, snapshot, exec) is sent as one URL path segment. Before, an id such as `../machines/<id>` or `x?y#z` was put into the path as it was, and `fetch` resolves `..` — so an id taken from untrusted input could make a call such as `deleteVolume()` reach a different route with your API key. `""`, `.` and `..` now throw `SistemoError`. Upgrade if your code passes ids that come from your own users.
+
 ### 0.2.5
 
 - `start()` with an `execId` that is already in use throws `APIError` 409 `exec_id_in_use`. It returned the earlier job instead, so the new command silently never ran.

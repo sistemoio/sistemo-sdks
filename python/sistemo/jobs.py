@@ -11,6 +11,7 @@ import codecs
 import time
 from typing import TYPE_CHECKING, Iterator
 
+from ._client import _seg
 from .errors import APIError, GoneError, MachineNotRunningError, NotFoundError, SistemoError
 
 
@@ -113,7 +114,7 @@ class Job:
         try:
             return self._apply(
                 self._sb._client.request(
-                    "GET", f"/v1/machines/{self._sb.id}/execs/{self.id}"
+                    "GET", f"/v1/machines/{_seg(self._sb.id)}/execs/{_seg(self.id)}"
                 )
             )
         except APIError as e:
@@ -165,7 +166,7 @@ class Job:
         try:
             return self._apply(
                 self._sb._client.request(
-                    "DELETE", f"/v1/machines/{self._sb.id}/execs/{self.id}"
+                    "DELETE", f"/v1/machines/{_seg(self._sb.id)}/execs/{_seg(self.id)}"
                 )
             )
         except APIError as e:
@@ -193,7 +194,7 @@ class Job:
             try:
                 page = self._sb._client.request(
                     "GET",
-                    f"/v1/machines/{self._sb.id}/execs/{self.id}/output"
+                    f"/v1/machines/{_seg(self._sb.id)}/execs/{_seg(self.id)}/output"
                     f"?stream={stream}&offset={offset}&limit={limit}",
                 )
             except APIError as e:
@@ -253,7 +254,7 @@ class Job:
             try:
                 page = self._sb._client.request(
                     "GET",
-                    f"/v1/machines/{self._sb.id}/execs/{self.id}/output"
+                    f"/v1/machines/{_seg(self._sb.id)}/execs/{_seg(self.id)}/output"
                     f"?stream={stream}&offset={offset}&limit=65536",
                 )
             except APIError as e:
