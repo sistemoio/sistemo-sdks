@@ -46,10 +46,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sistemoio/sistemo-sdk.git",
+    "url": "git+https://github.com/sistemoio/sistemo-sdks.git",
     "directory": "js"
   },
   "bugs": {
-    "url": "https://github.com/sistemoio/sistemo-sdk/issues"
+    "url": "https://github.com/sistemoio/sistemo-sdks/issues"
   }
 }
