@@ -267,6 +267,16 @@ function newIdempotencyKey(): string {
   return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+/**
+ * A 5xx whose body is not the API's JSON error: a proxy's answer, not the
+ * API's. The API answers every error with a JSON object carrying `code` and
+ * `detail`; a proxy or the edge answers with HTML or nothing.
+ */
+function fromTheEdge(e: APIError): boolean {
+  const apiBody = Boolean(e.code) || Boolean(e.body && typeof e.body.detail === "string" && e.body.detail);
+  return e.status >= 500 && e.status !== 501 && !apiBody && !(e instanceof ExecStartUnconfirmed);
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -374,7 +384,10 @@ export interface RequestOptions {
 export class Client {
   readonly baseUrl: string;
   lastRequestId?: string;
-  private readonly apiKey: string;
+  // ⚠ A real private field (#), not TypeScript's `private`, which is only a
+  // compile-time check: `console.log(client)`, `util.inspect(sandbox)` and
+  // `JSON.stringify(client)` all printed the full key into logs.
+  readonly #apiKey: string;
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
   private readonly retryBackoffMs: number;
@@ -390,7 +403,7 @@ export class Client {
         "no API key — pass { apiKey } or set the SISTEMO_API_KEY environment variable",
       );
     }
-    this.apiKey = apiKey;
+    this.#apiKey = apiKey;
     this.baseUrl = (opts.baseUrl ?? env.SISTEMO_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/$/, "");
     this.timeoutMs = opts.timeoutMs ?? 120_000;
     this.maxRetries = opts.maxRetries ?? 2;
@@ -477,7 +490,7 @@ export class Client {
     let text: string;
     try {
       const headers: Record<string, string> = {
-        Authorization: `Bearer ${this.apiKey}`,
+        Authorization: `Bearer ${this.#apiKey}`,
         Accept: "application/json",
         "User-Agent": USER_AGENT,
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -1142,7 +1155,24 @@ export class Sandbox {
       if (minted && e instanceof APIError && e.status === 409 && e.code === "exec_id_in_use") {
         return this.jobAfterUnconfirmedStart(execId, e);
       }
-      if (e instanceof SistemoError && !(e instanceof APIError)) {
+      // ⚠ A 5xx whose body is not the API's JSON error came from something
+      // between us and the API — a proxy or the edge (502, 504, 520-524). It is
+      // not an answer about the command: the guest may have started it before
+      // the reply was lost. Treat it like a dropped connection. A coded 5xx
+      // (no_host_available, …) is the API's own definite answer and still
+      // throws; 501 means the guest cannot run async commands at all.
+      if (e instanceof APIError && fromTheEdge(e)) {
+        if (minted) return this.jobAfterUnconfirmedStart(execId, e);
+        throw new ExecStartUnconfirmed(
+          e.status,
+          "no answer from the API while starting; the command may be running",
+          undefined,
+          { exec_id: execId },
+          { requestId: e.requestId },
+        );
+      }
+      // ⚠ An argument refusal means nothing was sent — never "may be running".
+      if (e instanceof SistemoError && !(e instanceof APIError) && !(e instanceof InvalidArgumentError)) {
         return this.jobAfterUnconfirmedStart(execId, e);
       }
       throw e;

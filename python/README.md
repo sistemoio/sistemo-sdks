@@ -308,6 +308,9 @@ a `400`, never a silent override. Every bind and unbind is in the Activity feed
 ### 0.2.7
 
 - A `409 exec_id_in_use` for an id the SDK generated itself (you did not pass one) now returns that command's job instead of raising. A fresh id cannot belong to anyone else, so the 409 means this same start reached the machine twice; the command is running. An id you choose still raises on reuse, as in 0.2.5.
+- `timeout=` now bounds the whole request, including reading the response body. It was applied to each socket read, so a server sending its body slowly could hold a call far longer (a 2-second timeout took 7.8 seconds against one byte every 0.6 s). The JS SDK already behaved this way.
+- A `502`, `504` or other proxy error (an HTML or empty body, not the API's JSON error) on `start()` / `run()` is no longer reported as a failure. The command may have started before the reply was lost, so `run()` now looks the job up by the id it generated and waits on it, as it does after a dropped connection, and never sends the command again. With an `exec_id` you chose, `start()` raises `ExecStartUnconfirmed` carrying that id. An error from the API itself (`no_host_available`, …) is still raised as before.
+- An id refused before sending (`""`, `.`, `..`) on `start()` now raises `InvalidArgumentError`; it was reported as `ExecStartUnconfirmed`, "the command may be running", although nothing was sent.
 
 ### 0.2.6
 

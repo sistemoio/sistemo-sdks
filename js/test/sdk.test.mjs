@@ -444,6 +444,24 @@ beforeEach(() => {
   delete process.env.SISTEMO_BASE_URL;
 });
 
+describe("the API key stays out of logs", () => {
+  // ⚠ TypeScript's `private` is compile-time only: console.log(sandbox),
+  // util.inspect(client) and JSON.stringify(client) all printed the full key.
+  it("is not in inspect() or JSON of a Client, Sandbox or Job", async () => {
+    const { inspect } = await import("node:util");
+    const secret = "sk_live_SHOULD_NEVER_BE_PRINTED";
+    const client = new Client({ apiKey: secret, baseUrl });
+    const sb = await Sandbox.create({ client });
+    for (const [what, v] of [["client", client], ["sandbox", sb]]) {
+      assert.ok(!inspect(v, { depth: Infinity, showHidden: true }).includes(secret), `inspect(${what}) shows the key`);
+      assert.ok(!JSON.stringify(v).includes(secret), `JSON.stringify(${what}) shows the key`);
+      assert.ok(!String(v).includes(secret), `String(${what}) shows the key`);
+    }
+    // Counter-guard: the key is still what authenticates the requests.
+    assert.equal(state.log.at(-1).auth, `Bearer ${secret}`);
+  });
+});
+
 describe("Client", () => {
   it("requires api key", () => {
     assert.throws(() => new Client({ baseUrl }), (e) => {

@@ -67,6 +67,21 @@ class ExecResult:
         return self.exit_code == 0 and not self.lost
 
 
+
+def _from_the_edge(e: APIError) -> bool:
+    """A 5xx whose body is not the API's JSON error: a proxy's answer, not the API's.
+
+    The API answers every error with a JSON object carrying ``code`` and
+    ``detail``; a proxy or the edge answers with HTML or nothing.
+    """
+    api_body = bool(e.code) or bool(e.body.get("detail"))
+    return (
+        e.status >= 500
+        and e.status != 501
+        and not api_body
+        and not isinstance(e, ExecStartUnconfirmed)
+    )
+
 class Sandbox:
     """An isolated microVM you can run code in.
 
@@ -309,6 +324,26 @@ class Sandbox:
             # that is running.
             if minted and e.status == 409 and e.code == "exec_id_in_use":
                 return self._job_after_unconfirmed_start(eid, e)
+            # ⚠ A 5xx whose body is not the API's JSON error came from
+            # something between us and the API — a proxy or the edge (502, 504,
+            # 520-524). It is not an answer about the command: the guest may
+            # have started it before the reply was lost. Treat it like a dropped
+            # connection. A coded 5xx (no_host_available, …) is the API's own
+            # definite answer and still raises; 501 means the guest cannot run
+            # async commands at all.
+            if _from_the_edge(e):
+                if minted:
+                    return self._job_after_unconfirmed_start(eid, e)
+                raise ExecStartUnconfirmed(
+                    e.status,
+                    "no answer from the API while starting; the command may be running",
+                    None,
+                    {"exec_id": eid},
+                    request_id=e.request_id,
+                ) from e
+            raise
+        except InvalidArgumentError:
+            # ⚠ Refused before anything was sent — never "may be running".
             raise
         except SistemoError as e:
             # Connection / timeout / invalid JSON. The POST is not retried

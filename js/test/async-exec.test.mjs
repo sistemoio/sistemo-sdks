@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import {
   APIError,
   AsyncExecUnsupportedError,
+  InvalidArgumentError,
   ExecStartUnconfirmed,
   GoneError,
   JobTimeout,
@@ -60,6 +61,12 @@ before(async () => {
         try { parsed = JSON.parse(Buffer.concat(bodyChunks).toString() || "{}"); } catch { /* ignore */ }
         (scene.starts ??= []).push(parsed.exec_id);
         (scene.startBodies ??= []).push(parsed);
+        if (scene.startRaw) {
+          // A proxy's answer: not JSON, not the API's error shape.
+          const [status, raw] = scene.startRaw;
+          res.writeHead(status, { "content-type": "text/html", "content-length": Buffer.byteLength(raw) });
+          return res.end(raw);
+        }
         if (scene.startStatus) return send(scene.startStatus, scene.startBody ?? {});
         return send(202, { ...scene.job, exec_id: parsed.exec_id ?? scene.job.exec_id });
       }
@@ -305,6 +312,63 @@ describe("start semantics", () => {
         return true;
       },
     );
+  });
+
+  // ⚠ A 502/504 from the edge after the guest accepted the command is not an
+  // answer about the command. run() used to throw a plain APIError and the id it
+  // minted was lost, so a caller retrying run() ran the script twice.
+  for (const status of [502, 504, 520, 524]) {
+    it(`a proxy ${status} on start is looked up by the minted id, never re-POSTed`, async () => {
+      scene.startRaw = [status, "<html><body>Bad gateway</body></html>"];
+      scene.job = jobRec("succeeded", 0);
+      scene.pages = [page(0, Buffer.from("ok\n"), true)];
+      const sb = await newSandbox();
+      const r = await sb.run("echo hi");
+      assert.equal(r.exitCode, 0);
+      assert.equal(r.stdout, "ok\n");
+      assert.ok((scene.gets ?? []).length > 0, "must look the minted id up");
+      assert.equal((scene.starts ?? []).length, 1, "must never re-POST");
+    });
+  }
+
+  it("a proxy 5xx on a caller-chosen id says it may be running, with the id", async () => {
+    scene.startRaw = [502, "<html>Bad gateway</html>"];
+    const sb = await newSandbox();
+    await assert.rejects(
+      () => sb.start("./deploy.sh", 120, { execId: "my-id-1" }),
+      (e) => {
+        assert.ok(e instanceof ExecStartUnconfirmed);
+        assert.equal(e.execId, "my-id-1");
+        return true;
+      },
+    );
+    assert.equal((scene.gets ?? []).length, 0);
+    assert.equal((scene.starts ?? []).length, 1);
+  });
+
+  it("the API's own 5xx is an answer, not looked up (counter-guard)", async () => {
+    for (const [status, body] of [
+      [503, { code: "no_host_available", detail: "no host" }],
+      [500, { code: "internal_error", detail: "boom" }],
+    ]) {
+      for (const k of ["gets", "starts"]) delete scene[k];
+      scene.startStatus = status;
+      scene.startBody = body;
+      const sb = await newSandbox();
+      await assert.rejects(() => sb.start("x"), (e) => !(e instanceof ExecStartUnconfirmed));
+      assert.equal((scene.gets ?? []).length, 0, `${status}: an API answer must not be looked up`);
+    }
+  });
+
+  it("a refused id is an InvalidArgumentError, never 'may be running'", async () => {
+    const sb = await newSandbox();
+    sb.id = "..";
+    await assert.rejects(() => sb.start("x"), (e) => {
+      assert.ok(e instanceof InvalidArgumentError, `got ${e?.constructor?.name}`);
+      assert.ok(!(e instanceof ExecStartUnconfirmed));
+      return true;
+    });
+    assert.equal((scene.starts ?? []).length, 0);
   });
 
   it("a plain 503 is NOT an unconfirmed start", async () => {
