@@ -313,6 +313,14 @@ a `400`, never a silent override. Every bind and unbind is in the Activity feed
 
 ## Changelog
 
+### 0.2.7
+
+- A `409 exec_id_in_use` for an id the SDK generated itself (you did not pass one) now returns that command's job instead of raising. A fresh id cannot belong to anyone else, so the 409 means this same start reached the machine twice; the command is running. An id you choose still raises on reuse, as in 0.2.5.
+- Arguments refused before sending (an empty or over-long `idempotencyKey`, an id of `""`, `.` or `..`, an unknown `network`) throw `InvalidArgumentError`, the same name as in Python. It extends `SistemoError`, so existing `catch` blocks still see it.
+- Security: `console.log(client)`, `console.log(sandbox)`, `util.inspect(…)` and `JSON.stringify(client)` no longer print your API key. It was a TypeScript `private` field, which is not hidden at runtime; it is now a real private field. Upgrade if you log SDK objects.
+- A `502`, `504` or other proxy error (an HTML or empty body, not the API's JSON error) on `start()` / `run()` is no longer reported as a failure. The command may have started before the reply was lost, so `run()` now looks the job up by the id it generated and waits on it, as it does after a dropped connection, and never sends the command again. With an `execId` you chose, `start()` throws `ExecStartUnconfirmed` carrying that id. An error from the API itself (`no_host_available`, …) is still thrown as before.
+- An id refused before sending (`""`, `.`, `..`) on `start()` now throws `InvalidArgumentError`; it was reported as `ExecStartUnconfirmed`, "the command may be running", although nothing was sent.
+
 ### 0.2.6
 
 - A `429` no longer uses up `maxRetries`. A call that is safe to retry (a create, a GET, a DELETE, a POST with an idempotency key) waits out rate limits after `Retry-After` for up to `rateLimitWaitMs` (default 60000), so a burst of creates (say 10 at once against the 1/s machine limit) completes instead of raising after three tries. `maxRetries=0` still disables every retry.

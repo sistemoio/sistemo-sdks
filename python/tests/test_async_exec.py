@@ -53,6 +53,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.endswith("/execs"):
             SCENE.setdefault("starts", []).append(body.get("exec_id"))
             SCENE.setdefault("start_bodies", []).append(body)
+            if SCENE.get("start_raw"):
+                # A proxy's answer: not JSON, not the API's error shape.
+                status, raw_body = SCENE["start_raw"]
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(raw_body)))
+                self.end_headers()
+                self.wfile.write(raw_body)
+                return None
             if SCENE.get("start_status"):
                 return self._send(SCENE["start_status"], SCENE.get("start_body", {}))
             rec = dict(SCENE["job"])
@@ -259,6 +268,79 @@ class AsyncExecTest(unittest.TestCase):
                 self.assertEqual(cm.exception.status, 409)
                 self.assertFalse(SCENE.get("gets"), "must not look the old job up")
                 self.assertEqual(len(SCENE.get("starts", [])), 1)
+
+    def test_a_409_on_an_id_the_sdk_minted_is_that_job(self):
+        """A fresh SDK-minted UUID cannot belong to anyone else: a 409 for it is
+        this start, delivered twice. Return the job; never report a running
+        command as a failure. (A caller-chosen id still raises — see above.)"""
+        SCENE["start_status"] = 409
+        SCENE["start_body"] = {"code": "exec_id_in_use", "detail": "exec_id already exists"}
+        SCENE["job"] = job_rec("running")
+        sb = self.sandbox()
+        job = sb.start("echo hi")
+        self.assertEqual(job.state, "running")
+        self.assertTrue(SCENE.get("gets"), "must look the job up")
+        self.assertEqual(len(SCENE.get("starts", [])), 1, "must never re-POST")
+
+    def test_a_proxy_5xx_on_start_is_looked_up_not_raised(self):
+        """⚠ A 502/504 from the edge after the guest accepted the command is not
+        an answer about the command. run() used to raise a plain APIError and
+        the id it minted was lost, so a caller retrying run() ran the script
+        twice. It must find the job by the minted id, and never re-POST."""
+        for status in (502, 504, 520, 524):
+            with self.subTest(status=status):
+                SCENE.clear()
+                SCENE["start_raw"] = (status, b"<html><body>Bad gateway</body></html>")
+                SCENE["job"] = job_rec("succeeded", 0)
+                SCENE["pages"] = [page(0, b"ok\n", True)]
+                sb = self.sandbox()
+                r = sb.run("echo hi")
+                self.assertEqual(r.exit_code, 0)
+                self.assertEqual(r.stdout, "ok\n")
+                self.assertTrue(SCENE.get("gets"), "must look the minted id up")
+                self.assertEqual(len(SCENE.get("starts", [])), 1, "must never re-POST")
+
+    def test_a_proxy_5xx_on_a_caller_chosen_id_says_it_may_be_running(self):
+        """A caller-chosen id may be one they reused, so the SDK does not look it
+        up — but it must say the command may be running, with the id."""
+        SCENE["start_raw"] = (502, b"<html>Bad gateway</html>")
+        sb = self.sandbox()
+        with self.assertRaises(ExecStartUnconfirmed) as cm:
+            sb.start("./deploy.sh", exec_id="my-id-1")
+        self.assertEqual(cm.exception.exec_id, "my-id-1")
+        self.assertFalse(SCENE.get("gets"))
+        self.assertEqual(len(SCENE.get("starts", [])), 1)
+
+    def test_the_apis_own_5xx_is_still_an_answer(self):
+        """Counter-guard: a 5xx in the API's JSON error shape (no_host_available,
+        an old guest's 501) is a definite refusal and is raised, not looked up."""
+        for status, body, cls in (
+            (503, {"code": "no_host_available", "detail": "no host"}, None),
+            (500, {"code": "internal_error", "detail": "boom"}, None),
+            (501, {"detail": "async exec is not available"}, AsyncExecUnsupportedError),
+        ):
+            with self.subTest(status=status):
+                SCENE.clear()
+                SCENE["job"] = job_rec("running")
+                SCENE["start_status"] = status
+                SCENE["start_body"] = body
+                sb = self.sandbox()
+                with self.assertRaises(cls or Exception) as cm:
+                    sb.start("x")
+                self.assertNotIsInstance(cm.exception, ExecStartUnconfirmed)
+                self.assertFalse(SCENE.get("gets"), "an API answer must not be looked up")
+
+    def test_a_refused_id_is_invalid_argument_never_may_be_running(self):
+        """An argument refusal means nothing was sent; it used to fall into the
+        dropped-connection branch and come back as ExecStartUnconfirmed."""
+        from sistemo.errors import InvalidArgumentError
+
+        sb = self.sandbox()
+        sb.id = ".."
+        with self.assertRaises(InvalidArgumentError) as cm:
+            sb.start("x")
+        self.assertNotIsInstance(cm.exception, ExecStartUnconfirmed)
+        self.assertFalse(SCENE.get("starts"))
 
     def test_start_refused_409s_do_not_get(self):
         from sistemo.errors import (

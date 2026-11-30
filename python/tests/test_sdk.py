@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import threading
+import time
 import unittest
 
 from sistemo.errors import (
@@ -1721,3 +1722,67 @@ class LockedNetworkAndSecretsTest(unittest.TestCase):
         secrets = c.list_secrets()
         self.assertEqual(secrets[0]["name"], "STRIPE_KEY")
         self.assertNotIn("value", secrets[0])
+
+
+class BodyDeadlineTest(unittest.TestCase):
+    """⚠ The timeout bounds the whole request, body included. urlopen's timeout
+    is per socket operation, so a body trickled a byte at a time never tripped
+    it (timeout=2 took 7.8 s against one byte every 0.6 s)."""
+
+    def test_a_trickled_body_times_out(self) -> None:
+        import socket as _socket
+
+        payload = b'{"images": []}'
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                try:
+                    for b in payload:
+                        self.wfile.write(bytes([b]))
+                        self.wfile.flush()
+                        time.sleep(0.3)
+                except (BrokenPipeError, ConnectionResetError, _socket.error):
+                    pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        c = Client(api_key="k", base_url=f"http://127.0.0.1:{srv.server_port}", timeout=1, max_retries=0)
+        t = time.monotonic()
+        with self.assertRaises(SistemoError) as cm:
+            c.list_images()
+        elapsed = time.monotonic() - t
+        self.assertIn("timeout", str(cm.exception))
+        self.assertLess(elapsed, 2.0, f"the 1 s timeout took {elapsed:.1f} s")
+
+    def test_a_slow_body_within_the_timeout_is_read_whole(self) -> None:
+        """Counter-guard: the deadline must not cut a body that arrives in time."""
+        payload = b'{"images": [{"name": "base"}]}'
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                half = len(payload) // 2
+                self.wfile.write(payload[:half])
+                self.wfile.flush()
+                time.sleep(0.3)
+                self.wfile.write(payload[half:])
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        c = Client(api_key="k", base_url=f"http://127.0.0.1:{srv.server_port}", timeout=5, max_retries=0)
+        self.assertEqual(c.list_images(), [{"name": "base"}])

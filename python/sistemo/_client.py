@@ -135,6 +135,59 @@ def _json_object(raw: bytes) -> Any:
     return parsed
 
 
+_READ_CHUNK = 64 * 1024
+
+
+def _read_by(resp: Any, deadline: float) -> bytes:
+    """Read the whole body, raising ``socket.timeout`` once ``deadline`` passes.
+
+    Each read is a single ``read1`` (at most one receive), the socket's timeout
+    is narrowed to the time left before it, and the deadline is checked
+    between reads — so a body that arrives slowly but steadily cannot outlast
+    it. A body shorter than its Content-Length raises ``IncompleteRead``, as
+    ``resp.read()`` does; reading in pieces would otherwise hide it.
+    """
+    inner = _http_response(resp)
+    if inner is None:  # not an http.client response (a test double): plain read
+        return resp.read()
+    sock = _socket_of(inner)
+    chunks = []
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("timed out reading the response body")
+        if sock is not None:
+            try:
+                sock.settimeout(remaining)
+            except OSError:
+                # http.client closes the socket once the body is complete; the
+                # read below then returns b"" and ends the loop.
+                sock = None
+        chunk = inner.read1(_READ_CHUNK)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if inner.length:  # bytes promised by Content-Length that never came
+        raise http.client.IncompleteRead(data, inner.length)
+    return data
+
+
+def _http_response(resp: Any) -> http.client.HTTPResponse | None:
+    """The http.client response itself, unwrapping an HTTPError."""
+    if isinstance(resp, http.client.HTTPResponse):
+        return resp
+    fp = getattr(resp, "fp", None)
+    return fp if isinstance(fp, http.client.HTTPResponse) else None
+
+
+def _socket_of(resp: http.client.HTTPResponse) -> Any:
+    """The socket under an http.client response, or None if it cannot be found."""
+    raw = getattr(getattr(resp, "fp", None), "raw", None)
+    sock = getattr(raw, "_sock", None)
+    return sock if hasattr(sock, "settimeout") else None
+
+
 def _qs(path: str, **params: Any) -> str:
     """Append ``limit`` / ``cursor`` (and any other query) when they are set."""
     pairs = []
@@ -284,15 +337,22 @@ class Client:
         if headers:
             for k, v in headers.items():
                 req.add_header(k, v)
+        # ⚠ The timeout bounds the WHOLE request, body included, as the JS
+        # SDK's does. urlopen's timeout is per socket operation, so a server
+        # that trickled its body a byte at a time never tripped it: timeout=2
+        # took 7.8 s against one byte every 0.6 s.
+        deadline = time.monotonic() + self.timeout
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read()
+                raw = _read_by(resp, deadline)
                 return _json_object(raw)
         except urllib.error.HTTPError as e:
             # ⚠ e.read() can IncompleteRead the same way resp.read() can.
             # Leaving it uncaught leaked a stdlib type and skipped retry on 5xx.
             try:
-                raw = e.read()
+                raw = _read_by(e, deadline)
+            except (socket.timeout, TimeoutError):
+                raw = b""
             except (http.client.HTTPException, ConnectionError, OSError):
                 raw = b""
             detail, code, parsed = "request failed", None, None
