@@ -313,6 +313,11 @@ a `400`, never a silent override. Every bind and unbind is in the Activity feed
 
 ## Changelog
 
+### 0.2.7
+
+- A `409 exec_id_in_use` for an id the SDK generated itself (you did not pass one) now returns that command's job instead of raising. A fresh id cannot belong to anyone else, so the 409 means this same start reached the machine twice; the command is running. An id you choose still raises on reuse, as in 0.2.5.
+- Arguments refused before sending (an empty or over-long `idempotencyKey`, an id of `""`, `.` or `..`, an unknown `network`) throw `InvalidArgumentError`, the same name as in Python. It extends `SistemoError`, so existing `catch` blocks still see it.
+
 ### 0.2.6
 
 - A `429` no longer uses up `maxRetries`. A call that is safe to retry (a create, a GET, a DELETE, a POST with an idempotency key) waits out rate limits after `Retry-After` for up to `rateLimitWaitMs` (default 60000), so a burst of creates (say 10 at once against the 1/s machine limit) completes instead of raising after three tries. `maxRetries=0` still disables every retry.

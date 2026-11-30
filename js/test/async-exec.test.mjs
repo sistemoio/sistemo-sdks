@@ -232,6 +232,17 @@ describe("start semantics", () => {
     });
   }
 
+  it("a 409 on an id the SDK minted is that job, not an error", async () => {
+    scene.startStatus = 409;
+    scene.startBody = { code: "exec_id_in_use", detail: "exec_id already exists" };
+    scene.job = jobRec("running");
+    const sb = await newSandbox();
+    const job = await sb.start("echo hi");
+    assert.equal(job.state, "running");
+    assert.ok((scene.gets ?? []).length > 0, "must look the job up");
+    assert.equal((scene.starts ?? []).length, 1, "must never re-POST");
+  });
+
   for (const [code, name] of [
     ["too_many_execs", "TooManyExecsError"],
     ["machine_process_limit", "ProcessLimitError"],

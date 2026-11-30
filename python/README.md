@@ -305,6 +305,10 @@ a `400`, never a silent override. Every bind and unbind is in the Activity feed
 
 ## Changelog
 
+### 0.2.7
+
+- A `409 exec_id_in_use` for an id the SDK generated itself (you did not pass one) now returns that command's job instead of raising. A fresh id cannot belong to anyone else, so the 409 means this same start reached the machine twice; the command is running. An id you choose still raises on reuse, as in 0.2.5.
+
 ### 0.2.6
 
 - A `429` no longer uses up `max_retries`. A call that is safe to retry (a create, a GET, a DELETE, a POST with an idempotency key) waits out rate limits after `Retry-After` for up to `rate_limit_wait=` (seconds, default 60), so a burst of creates (say 10 at once against the 1/s machine limit) completes instead of raising after three tries. `max_retries=0` still disables every retry.

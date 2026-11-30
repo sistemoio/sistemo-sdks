@@ -225,7 +225,7 @@ class Sandbox:
         """
         eid = str(uuid.uuid4())
         try:
-            job = self.start(script, timeout=timeout, exec_id=eid, env=env, cwd=cwd)
+            job = self._start(script, timeout, eid, env, cwd, minted=True)
         except ExecStartUnconfirmed as e:
             try:
                 job = self.job(eid)
@@ -273,7 +273,19 @@ class Sandbox:
         POST is recovered the same way: GET that id (404 retried briefly),
         never re-POST.
         """
-        eid = exec_id or str(uuid.uuid4())
+        return self._start(script, timeout, exec_id or str(uuid.uuid4()), env, cwd,
+                           minted=exec_id is None)
+
+    def _start(
+        self,
+        script: str,
+        timeout: int,
+        eid: str,
+        env: dict[str, str] | None,
+        cwd: str | None,
+        *,
+        minted: bool,
+    ) -> Job:
         body: dict = {"exec_id": eid, "script": script, "timeout_sec": timeout}
         if env:
             body["env"] = env
@@ -286,12 +298,17 @@ class Sandbox:
                 body,
                 max_retries=0,
             )
-        except APIError:
-            # Every definite answer stands — a 409 included. ⚠ exec_id_in_use is
-            # NOT "already started, here it is": the POST is sent once, never
-            # retried, so a 409 for this id means the CALLER reused it, and
-            # handing back that old job silently dropped the new command (0.2.4).
-            # A lost start is the connection branch below.
+        except APIError as e:
+            # Every definite answer stands — a 409 included — when YOU chose the
+            # id: exec_id_in_use then means you reused it, and handing back the
+            # old job silently dropped the new command (0.2.4).
+            # ⚠ An id this SDK minted (a fresh UUID nobody else holds) is
+            # different: a 409 for it can only be this very start, already
+            # accepted on a path that delivered the request twice. That job is
+            # ours, so look it up instead of reporting a failure for a command
+            # that is running.
+            if minted and e.status == 409 and e.code == "exec_id_in_use":
+                return self._job_after_unconfirmed_start(eid, e)
             raise
         except SistemoError as e:
             # Connection / timeout / invalid JSON. The POST is not retried

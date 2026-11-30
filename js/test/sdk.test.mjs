@@ -1016,6 +1016,17 @@ describe("request id and Retry-After", () => {
     assert.ok(d <= 60_000, `delay ${d} must cap at 60s`);
   });
 
+  it("argument refusals are InvalidArgumentError, still a SistemoError", async () => {
+    const { InvalidArgumentError } = await import("../dist/index.js");
+    const c = new Client({ apiKey: "k", baseUrl, maxRetries: 0 });
+    for (const key of ["", "x".repeat(256)]) {
+      await assert.rejects(
+        () => c.request("POST", "/v1/machines", {}, { idempotencyKey: key }),
+        (e) => e instanceof InvalidArgumentError && e instanceof SistemoError && e.name === "InvalidArgumentError",
+      );
+    }
+  });
+
   it("retryDelayMs honours Retry-After on a 503 (audit AF4)", () => {
     const err = new APIError(503, "busy", "no_host_available", {}, { retryAfter: 5 });
     assert.ok(retryDelayMs(0, 10, 8000, err, () => 0.5) >= 5000);

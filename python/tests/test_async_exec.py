@@ -260,6 +260,19 @@ class AsyncExecTest(unittest.TestCase):
                 self.assertFalse(SCENE.get("gets"), "must not look the old job up")
                 self.assertEqual(len(SCENE.get("starts", [])), 1)
 
+    def test_a_409_on_an_id_the_sdk_minted_is_that_job(self):
+        """A fresh SDK-minted UUID cannot belong to anyone else: a 409 for it is
+        this start, delivered twice. Return the job; never report a running
+        command as a failure. (A caller-chosen id still raises — see above.)"""
+        SCENE["start_status"] = 409
+        SCENE["start_body"] = {"code": "exec_id_in_use", "detail": "exec_id already exists"}
+        SCENE["job"] = job_rec("running")
+        sb = self.sandbox()
+        job = sb.start("echo hi")
+        self.assertEqual(job.state, "running")
+        self.assertTrue(SCENE.get("gets"), "must look the job up")
+        self.assertEqual(len(SCENE.get("starts", [])), 1, "must never re-POST")
+
     def test_start_refused_409s_do_not_get(self):
         from sistemo.errors import (
             DiskFullError,

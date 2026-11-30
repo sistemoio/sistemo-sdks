@@ -17,7 +17,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the production WAF (Cloudflare) blocks generic
 // library UAs with a 403. Browsers ignore attempts to set User-Agent and send
 // their own (which the WAF allows), so this is a no-op there.
-const USER_AGENT = "@sistemo/sdk/0.2.6";
+const USER_AGENT = "@sistemo/sdk/0.2.7";
 
 /**
  * After a POST /execs whose ACK was lost, GET of the minted id retries 404
@@ -36,6 +36,19 @@ const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 export class SistemoError extends Error {}
 
 /**
+ * An argument this SDK refused before sending anything (an empty or over-long
+ * idempotency key, an id of "", "." or "..", an unknown network mode). The same
+ * name as Python's `InvalidArgumentError`; it is a {@link SistemoError}, so
+ * existing `catch` blocks still see it.
+ */
+export class InvalidArgumentError extends SistemoError {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidArgumentError";
+  }
+}
+
+/**
  * One URL path segment for an id the caller passed in.
  *
  * An id is interpolated into a path like `/v1/volumes/${id}`. Unencoded, an id
@@ -47,7 +60,7 @@ export class SistemoError extends Error {}
 export function seg(value: string): string {
   const text = String(value);
   if (text === "" || text === "." || text === "..") {
-    throw new SistemoError(`invalid id: ${JSON.stringify(text)}`);
+    throw new InvalidArgumentError(`invalid id: ${JSON.stringify(text)}`);
   }
   return encodeURIComponent(text);
 }
@@ -899,7 +912,7 @@ const MAX_IDEMPOTENCY_KEY_LEN = 255;
 function checkIdempotencyKey(key: string | undefined): void {
   if (key === undefined) return;
   if (key.length === 0 || key.length > MAX_IDEMPOTENCY_KEY_LEN || !/^[!-~]+$/.test(key)) {
-    throw new SistemoError(
+    throw new InvalidArgumentError(
       `idempotencyKey must be 1-${MAX_IDEMPOTENCY_KEY_LEN} printable ASCII characters with no spaces (got ${key.length}) — a UUID is ideal`,
     );
   }
@@ -908,14 +921,14 @@ function checkIdempotencyKey(key: string | undefined): void {
 /** Refuse locally what the API would refuse, before anything is sent. */
 function checkNetworkArgs(network: string | undefined, allow: unknown): void {
   if (network !== undefined && network !== "open" && network !== "locked") {
-    throw new SistemoError(`network must be "open" or "locked" (got ${JSON.stringify(network)})`);
+    throw new InvalidArgumentError(`network must be "open" or "locked" (got ${JSON.stringify(network)})`);
   }
   if (typeof allow === "string") {
     // A bare string would be spread into single characters.
     throw new TypeError('allow must be an array of host names, e.g. ["pypi.org"]');
   }
   if (Array.isArray(allow) && allow.length > 0 && network !== "locked") {
-    throw new SistemoError('allow only applies when network is "locked"');
+    throw new InvalidArgumentError('allow only applies when network is "locked"');
   }
 }
 
@@ -1000,7 +1013,7 @@ export class Sandbox {
    */
   static async connect(id: string, opts: SandboxOptions = {}): Promise<Sandbox> {
     if (!id) {
-      throw new SistemoError("machine id is required");
+      throw new InvalidArgumentError("machine id is required");
     }
     const client = opts.client ?? new Client(opts);
     const machine = await client.request<MachineRecord>("GET", `/v1/machines/${seg(id)}`);
@@ -1039,7 +1052,7 @@ export class Sandbox {
     const execId = newIdempotencyKey();
     let job: Job;
     try {
-      job = await this.start(script, timeoutSec, { execId, ...opts });
+      job = await this.startWith(script, timeoutSec, { execId, ...opts }, true);
     } catch (e) {
       if (e instanceof ExecStartUnconfirmed) {
         try {
@@ -1096,6 +1109,16 @@ export class Sandbox {
     timeoutSec = 120,
     opts: { execId?: string; env?: Record<string, string>; cwd?: string } = {},
   ): Promise<Job> {
+    return this.startWith(script, timeoutSec, opts, opts.execId === undefined);
+  }
+
+  /** @internal start(), knowing whether this SDK minted the id. */
+  private async startWith(
+    script: string,
+    timeoutSec: number,
+    opts: { execId?: string; env?: Record<string, string>; cwd?: string },
+    minted: boolean,
+  ): Promise<Job> {
     const execId = opts.execId ?? newIdempotencyKey();
     const body: Record<string, unknown> = { exec_id: execId, script, timeout_sec: timeoutSec };
     if (opts.env && Object.keys(opts.env).length) body.env = opts.env;
@@ -1113,6 +1136,12 @@ export class Sandbox {
       // "already started, here it is": the POST is sent once, never retried, so a
       // 409 for this id means the CALLER reused it, and handing back that old job
       // silently dropped the new command (0.2.4). A lost start is the branch below.
+      // ⚠ An id this SDK minted (a fresh UUID nobody else holds) is different: a
+      // 409 for it can only be this very start, already accepted on a path that
+      // delivered the request twice. That job is ours — look it up.
+      if (minted && e instanceof APIError && e.status === 409 && e.code === "exec_id_in_use") {
+        return this.jobAfterUnconfirmedStart(execId, e);
+      }
       if (e instanceof SistemoError && !(e instanceof APIError)) {
         return this.jobAfterUnconfirmedStart(execId, e);
       }
