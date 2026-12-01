@@ -61,6 +61,10 @@ before(async () => {
         try { parsed = JSON.parse(Buffer.concat(bodyChunks).toString() || "{}"); } catch { /* ignore */ }
         (scene.starts ??= []).push(parsed.exec_id);
         (scene.startBodies ??= []).push(parsed);
+        if (scene.startDrop) {
+          // The POST arrived and the reply is lost: close without answering.
+          return req.socket.destroy();
+        }
         if (scene.startRaw) {
           // A proxy's answer: not JSON, not the API's error shape.
           const [status, raw] = scene.startRaw;
@@ -358,6 +362,40 @@ describe("start semantics", () => {
       await assert.rejects(() => sb.start("x"), (e) => !(e instanceof ExecStartUnconfirmed));
       assert.equal((scene.gets ?? []).length, 0, `${status}: an API answer must not be looked up`);
     }
+  });
+
+  // ⚠ A caller-chosen id may already name an older job. After a dropped start
+  // the SDK looked it up and returned the OLD finished job as this command.
+  it("a lost start with a caller-chosen id never returns an older job", async () => {
+    scene.startDrop = true;
+    scene.job = jobRec("succeeded", 0, { exec_id: "caller-chosen-1" });
+    const sb = await newSandbox();
+    await assert.rejects(
+      () => sb.start("echo NEW", 120, { execId: "caller-chosen-1" }),
+      (e) => {
+        assert.ok(e instanceof ExecStartUnconfirmed, `got ${e?.constructor?.name}`);
+        assert.equal(e.execId, "caller-chosen-1");
+        return true;
+      },
+    );
+    assert.equal((scene.gets ?? []).length, 0, "must not look a caller-chosen id up");
+    assert.equal((scene.starts ?? []).length, 1);
+  });
+
+  it("a lost start with a minted id is looked up (counter-guard)", async () => {
+    scene.startDrop = true;
+    scene.job = jobRec("succeeded", 0);
+    scene.pages = [page(0, Buffer.from("ok\n"), true)];
+    const sb = await newSandbox();
+    const r = await sb.run("echo hi");
+    assert.equal(r.exitCode, 0);
+    assert.ok((scene.gets ?? []).length > 0);
+  });
+
+  it("an empty execId is refused before sending", async () => {
+    const sb = await newSandbox();
+    await assert.rejects(() => sb.start("x", 120, { execId: "" }), InvalidArgumentError);
+    assert.equal((scene.starts ?? []).length, 0);
   });
 
   it("a refused id is an InvalidArgumentError, never 'may be running'", async () => {

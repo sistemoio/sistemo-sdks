@@ -17,7 +17,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the production WAF (Cloudflare) blocks generic
 // library UAs with a 403. Browsers ignore attempts to set User-Agent and send
 // their own (which the WAF allows), so this is a no-op there.
-const USER_AGENT = "@sistemo/sdk/0.2.7";
+const USER_AGENT = "@sistemo/sdk/0.2.8";
 
 /**
  * After a POST /execs whose ACK was lost, GET of the minted id retries 404
@@ -1122,6 +1122,11 @@ export class Sandbox {
     timeoutSec = 120,
     opts: { execId?: string; env?: Record<string, string>; cwd?: string } = {},
   ): Promise<Job> {
+    if (opts.execId === "") {
+      // "" used to be sent as-is here and to mean "mint one" in Python. Neither is a
+      // choice anyone makes on purpose: refuse it, before anything is sent.
+      throw new InvalidArgumentError("execId must not be empty — omit it to have one generated");
+    }
     return this.startWith(script, timeoutSec, opts, opts.execId === undefined);
   }
 
@@ -1173,6 +1178,18 @@ export class Sandbox {
       }
       // ⚠ An argument refusal means nothing was sent — never "may be running".
       if (e instanceof SistemoError && !(e instanceof APIError) && !(e instanceof InvalidArgumentError)) {
+        // ⚠ Only for an id THIS SDK minted. A caller-chosen id may already name an
+        // older job (a reused id): looking it up returned that job as if it were
+        // this start, and a command that may never have run was reported done.
+        if (!minted) {
+          throw new ExecStartUnconfirmed(
+            503,
+            "connection dropped while starting; the command may be running",
+            undefined,
+            { exec_id: execId },
+            { requestId: this.client.lastRequestId },
+          );
+        }
         return this.jobAfterUnconfirmedStart(execId, e);
       }
       throw e;
@@ -1595,10 +1612,10 @@ export class Job {
    */
   async wait(opts: { timeoutMs?: number; pollIntervalMs?: number } = {}): Promise<this> {
     const poll = opts.pollIntervalMs ?? 1000;
-    const deadline = opts.timeoutMs === undefined ? undefined : Date.now() + opts.timeoutMs;
+    const deadline = opts.timeoutMs === undefined ? undefined : monotonicMs() + opts.timeoutMs;
     for (;;) {
       if (this.done) return this;
-      if (deadline !== undefined && Date.now() >= deadline) {
+      if (deadline !== undefined && monotonicMs() >= deadline) {
         throw new JobTimeout(
           `job ${this.id} is still ${this.state} after ${opts.timeoutMs}ms ` +
             `(it is still running; poll it again or cancel it)`,
@@ -1612,7 +1629,7 @@ export class Job {
       if (deadline === undefined) {
         await sleep(poll);
       } else {
-        const remaining = deadline - Date.now();
+        const remaining = deadline - monotonicMs();
         if (remaining <= 0) {
           throw new JobTimeout(
             `job ${this.id} is still ${this.state} after ${opts.timeoutMs}ms ` +
@@ -1656,7 +1673,7 @@ export class Job {
     const which = opts.stream ?? "stdout";
     const poll = opts.pollIntervalMs ?? 500;
     const limit = opts.limit ?? 65536;
-    const deadline = opts.timeoutMs === undefined ? undefined : Date.now() + opts.timeoutMs;
+    const deadline = opts.timeoutMs === undefined ? undefined : monotonicMs() + opts.timeoutMs;
     let offset = 0;
     for (;;) {
       let page: { next_offset?: number; data?: string; eof?: boolean };
@@ -1690,7 +1707,7 @@ export class Job {
       // means "nothing new yet"; treating it as the end truncates the output of
       // every job that pauses to think.
       if (page.eof) return;
-      if (deadline !== undefined && Date.now() >= deadline) {
+      if (deadline !== undefined && monotonicMs() >= deadline) {
         throw new JobTimeout(`job ${this.id} produced no further output within ${opts.timeoutMs}ms`);
       }
       await sleep(poll);
