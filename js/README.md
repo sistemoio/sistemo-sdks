@@ -315,6 +315,7 @@ a `400`, never a silent override. Every bind and unbind is in the Activity feed
 
 ### 0.2.9
 
+- `run()` and `wait()` on a command recheck after 0.1 s, then 0.2, 0.4 and so on up to `pollIntervalMs` (1 s). A command that finishes in milliseconds no longer waits up to a second for its result; long-running commands are still checked once per `pollIntervalMs`.
 - Rate-limit waits default to 120 seconds (`rateLimitWaitMs`, default 120000; was 60). A burst of 100 creates against the 1/s machine limit queues for about 80 seconds, so with the old default one create in a 10-way burst could still raise `RateLimitError`. Pass a smaller value to fail faster.
 - Every error reports its own class in `e.name`: a rate-limit error is `RateLimitError`, not `APIError`, in logs and stack traces. `instanceof` checks are unchanged.
 

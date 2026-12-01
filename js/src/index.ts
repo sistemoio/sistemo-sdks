@@ -275,6 +275,9 @@ function fromTheEdge(e: APIError): boolean {
   return e.status >= 500 && e.status !== 501 && !apiBody && !(e instanceof ExecStartUnconfirmed);
 }
 
+/** The first recheck of a running job (ms); later waits double up to the poll interval. */
+const FIRST_RECHECK_MS = 100;
+
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -1625,6 +1628,9 @@ export class Job {
   async wait(opts: { timeoutMs?: number; pollIntervalMs?: number } = {}): Promise<this> {
     const poll = opts.pollIntervalMs ?? 1000;
     const deadline = opts.timeoutMs === undefined ? undefined : monotonicMs() + opts.timeoutMs;
+    // Recheck after 100 ms, then 200, 400 … up to `poll` (the steady rate for a
+    // long job). A fixed 1 s interval made a 20 ms command cost about a second.
+    let delay = Math.min(FIRST_RECHECK_MS, poll);
     for (;;) {
       if (this.done) return this;
       if (deadline !== undefined && monotonicMs() >= deadline) {
@@ -1639,7 +1645,7 @@ export class Job {
       await this.refresh();
       if (this.done) return this;
       if (deadline === undefined) {
-        await sleep(poll);
+        await sleep(delay);
       } else {
         const remaining = deadline - monotonicMs();
         if (remaining <= 0) {
@@ -1648,8 +1654,9 @@ export class Job {
               `(it is still running; poll it again or cancel it)`,
           );
         }
-        await sleep(Math.min(poll, remaining));
+        await sleep(Math.min(delay, remaining));
       }
+      delay = Math.min(delay * 2, poll);
     }
   }
 

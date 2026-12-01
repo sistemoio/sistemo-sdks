@@ -479,6 +479,29 @@ class AsyncExecTest(unittest.TestCase):
         self.assertEqual(job.state, "succeeded")
         self.assertLess(time.monotonic() - t0, 1.0)
 
+    def test_wait_rechecks_fast_then_backs_off_to_the_interval(self):
+        """A fixed 1 s interval made every fast command cost ~1 s (E2B
+        comparison, 2026-12-01). Rechecks start at 0.1 s and double up to
+        poll_interval, which stays the steady rate for long jobs."""
+        from sistemo import jobs as jobs_mod
+        j = Job(self.sandbox(), job_rec("running"))
+        states = iter(["running"] * 6 + ["succeeded"])
+        sleeps: list[float] = []
+
+        def fake_refresh():
+            j.state = next(states)
+            return j
+
+        orig_sleep = jobs_mod.time.sleep
+        j.refresh = fake_refresh  # type: ignore[method-assign]
+        jobs_mod.time.sleep = sleeps.append  # type: ignore[assignment]
+        try:
+            j.wait(poll_interval=1.0)
+        finally:
+            jobs_mod.time.sleep = orig_sleep
+        self.assertEqual(sleeps[:5], [0.1, 0.2, 0.4, 0.8, 1.0])
+        self.assertTrue(all(x <= 1.0 for x in sleeps))
+
     def test_wait_returns_immediately_when_already_terminal(self):
         j = Job(self.sandbox(), job_rec("succeeded", 0))
         self.assertIs(j.wait(timeout=0.01), j)
