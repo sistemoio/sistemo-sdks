@@ -7,6 +7,8 @@ import json
 import os
 import random
 import socket
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -137,6 +139,22 @@ def _json_object(raw: bytes) -> Any:
 
 _READ_CHUNK = 64 * 1024
 
+#: Reuse a kept-alive connection only if it has been idle less than this. The
+#: edge closes idle client connections after minutes; replacing a connection
+#: well before that keeps "the server closed it as we wrote" a rare event.
+_KEEPALIVE_IDLE = 30.0
+#: The same, for a call that is not safe to replay (a POST without an
+#: Idempotency-Key, such as a command start).
+_KEEPALIVE_IDLE_UNSAFE = 5.0
+
+
+def _proxied(parts: urllib.parse.SplitResult) -> bool:
+    """Whether the environment routes this URL through an HTTP proxy."""
+    proxies = urllib.request.getproxies()
+    if parts.scheme not in proxies:
+        return False
+    return not urllib.request.proxy_bypass(parts.hostname or "")
+
 
 def _read_by(resp: Any, deadline: float) -> bytes:
     """Read the whole body, raising ``socket.timeout`` once ``deadline`` passes.
@@ -241,6 +259,35 @@ class Client:
         #: before raising RateLimitError. 429s do not use up ``max_retries``.
         self.rate_limit_wait = max(0.0, rate_limit_wait)
         self.last_request_id: str | None = None
+        # One kept-alive connection per thread (http.client connections are not
+        # thread-safe). Opening a fresh connection for every call cost ~0.2 s of
+        # DNS + TCP + TLS each time through the edge; sb.run() makes 3+ calls.
+        self._local = threading.local()
+        self._ssl_context: ssl.SSLContext | None = None
+
+    def close(self) -> None:
+        """Close this thread's kept-alive connection. Safe to call repeatedly;
+        the next request simply opens a new one."""
+        conn = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def __enter__(self) -> "Client":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        # Best effort: release this thread's socket when the client is dropped.
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def request(
         self,
@@ -326,79 +373,183 @@ class Client:
         idempotency_key: str | None,
     ) -> Any:
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(self.base_url + path, data=data, method=method)
-        req.add_header("Authorization", f"Bearer {self.api_key}")
-        req.add_header("Accept", "application/json")
-        req.add_header("User-Agent", USER_AGENT)
+        hdrs: dict[str, str] = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        }
         if data is not None:
-            req.add_header("Content-Type", "application/json")
+            hdrs["Content-Type"] = "application/json"
         if idempotency_key:
-            req.add_header("Idempotency-Key", idempotency_key)
+            hdrs["Idempotency-Key"] = idempotency_key
         if headers:
-            for k, v in headers.items():
-                req.add_header(k, v)
+            hdrs.update(headers)
         # ⚠ The timeout bounds the WHOLE request, body included, as the JS
-        # SDK's does. urlopen's timeout is per socket operation, so a server
-        # that trickled its body a byte at a time never tripped it: timeout=2
-        # took 7.8 s against one byte every 0.6 s.
+        # SDK's does. A per-socket-operation timeout never tripped against a
+        # server that trickled its body a byte at a time: timeout=2 took 7.8 s
+        # against one byte every 0.6 s.
         deadline = time.monotonic() + self.timeout
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = _read_by(resp, deadline)
-                return _json_object(raw)
-        except urllib.error.HTTPError as e:
-            # ⚠ e.read() can IncompleteRead the same way resp.read() can.
-            # Leaving it uncaught leaked a stdlib type and skipped retry on 5xx.
-            try:
-                raw = _read_by(e, deadline)
-            except (socket.timeout, TimeoutError):
-                raw = b""
-            except (http.client.HTTPException, ConnectionError, OSError):
-                raw = b""
-            detail, code, parsed = "request failed", None, None
-            try:
-                parsed = json.loads(raw)
-                # Some errors use `error` rather than `detail` (an unconfirmed
-                # exec start is the live example), so fall back rather than
-                # reporting "request failed" over a message that was right there.
-                detail = parsed.get("detail") or parsed.get("error") or detail
-                code = parsed.get("code")
-            except Exception:
-                parsed = None
-            retry_after = parse_retry_after(
-                e.headers.get("Retry-After") if e.headers else None
+            status, resp_headers, raw = self._exchange(
+                method, self.base_url + path, data, hdrs, deadline,
+                replay_safe=self._retry_safe(method, idempotency_key),
             )
-            request_id = None
-            if isinstance(parsed, dict):
-                request_id = parsed.get("request_id")
-            if not request_id and e.headers:
-                request_id = e.headers.get("X-Request-Id")
-            if not request_id:
-                request_id = self.last_request_id
-            raise api_error(
-                e.code,
-                detail,
-                code,
-                parsed if isinstance(parsed, dict) else None,
-                retry_after=retry_after,
-                request_id=str(request_id) if request_id else None,
-            ) from None
+        except (socket.timeout, TimeoutError) as e:
+            # ⚠ socket.timeout is only an alias of TimeoutError from Python 3.10;
+            # on the 3.8/3.9 floor a read timeout raises it directly.
+            raise SistemoError(f"connection error: timeout ({e})") from e
         except urllib.error.URLError as e:
             raise SistemoError(f"connection error: {e.reason}") from e
-        except (socket.timeout, TimeoutError) as e:
-            # ⚠ socket.timeout is only an alias of TimeoutError from Python 3.10.
-            # On the 3.8/3.9 floor this package declares, a READ timeout raises
-            # socket.timeout directly — urlopen does not wrap it in URLError —
-            # so catching TimeoutError alone let a raw stdlib exception escape
-            # to the caller and skipped the connection-retry path entirely.
-            raise SistemoError(f"connection error: timeout ({e})") from e
-        except (http.client.HTTPException, ConnectionError) as e:
-            # ⚠ RemoteDisconnected / IncompleteRead are HTTPException, not
-            # URLError. They fire when the peer closes after headers (or with
-            # no response at all) — urlopen can succeed and then resp.read()
-            # raises. Leaving them uncaught leaked a stdlib type and skipped
-            # the GET retry path.
+        except (http.client.HTTPException, OSError) as e:
+            # RemoteDisconnected / IncompleteRead (HTTPException), refused,
+            # reset, DNS failure, TLS failure (OSError): all connection-class.
             raise SistemoError(f"connection error: {e}") from e
+        if status < 400:
+            return _json_object(raw)
+        detail, code, parsed = "request failed", None, None
+        try:
+            parsed = json.loads(raw)
+            # Some errors use `error` rather than `detail` (an unconfirmed
+            # exec start is the live example), so fall back rather than
+            # reporting "request failed" over a message that was right there.
+            detail = parsed.get("detail") or parsed.get("error") or detail
+            code = parsed.get("code")
+        except Exception:
+            parsed = None
+        retry_after = parse_retry_after(resp_headers.get("Retry-After") if resp_headers else None)
+        request_id = None
+        if isinstance(parsed, dict):
+            request_id = parsed.get("request_id")
+        if not request_id and resp_headers:
+            request_id = resp_headers.get("X-Request-Id")
+        if not request_id:
+            request_id = self.last_request_id
+        raise api_error(
+            status,
+            detail,
+            code,
+            parsed if isinstance(parsed, dict) else None,
+            retry_after=retry_after,
+            request_id=str(request_id) if request_id else None,
+        ) from None
+
+    # --- transport -----------------------------------------------------------
+
+    def _exchange(
+        self,
+        method: str,
+        url: str,
+        data: bytes | None,
+        headers: dict[str, str],
+        deadline: float,
+        *,
+        replay_safe: bool,
+    ) -> tuple[int, Any, bytes]:
+        """Send one request and read the whole response: (status, headers, body).
+
+        Uses this thread's kept-alive connection. Falls back to urllib (a new
+        connection, as before 0.2.9) when a proxy applies to the URL — urllib
+        honours HTTP(S)_PROXY / NO_PROXY and a raw connection would not — and
+        when the server answers with a redirect, which urllib follows.
+
+        Error bodies are returned, not raised: the caller turns status >= 400
+        into an APIError. An error body that cannot be read becomes b"".
+        """
+        parts = urllib.parse.urlsplit(url)
+        if _proxied(parts):
+            return self._exchange_urllib(method, url, data, headers, deadline)
+        target = parts.path or "/"
+        if parts.query:
+            target += "?" + parts.query
+        for attempt in (0, 1):
+            # A call that must not be sent twice reuses only a connection used
+            # in the last few seconds, so "the server had closed it" — which
+            # would leave it unsent and unretryable — practically cannot happen.
+            conn, reused = self._connection(
+                parts, deadline, _KEEPALIVE_IDLE if replay_safe else _KEEPALIVE_IDLE_UNSAFE
+            )
+            try:
+                conn.request(method, target, body=data, headers=headers)
+                resp = conn.getresponse()
+            except (http.client.RemoteDisconnected, ConnectionResetError,
+                    BrokenPipeError, ConnectionAbortedError):
+                self.close()
+                # A kept-alive connection the server had already closed fails
+                # before any response; the request was never processed. Retry
+                # once on a fresh connection — but only a call that is safe to
+                # replay anyway, so a dropped exec start is never sent twice.
+                if reused and attempt == 0 and replay_safe:
+                    continue
+                raise
+            except BaseException:
+                self.close()
+                raise
+            if resp.status in (301, 302, 303, 307, 308):
+                self.close()
+                return self._exchange_urllib(method, url, data, headers, deadline)
+            try:
+                raw = _read_by(resp, deadline)
+            except BaseException:
+                self.close()
+                if resp.status >= 400:
+                    return resp.status, resp.headers, b""
+                raise
+            if resp.will_close:
+                self.close()
+            else:
+                self._local.last_used = time.monotonic()
+            return resp.status, resp.headers, raw
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _connection(
+        self, parts: urllib.parse.SplitResult, deadline: float, max_idle: float
+    ) -> tuple[Any, bool]:
+        """This thread's connection to the API host, opened if needed.
+
+        Returns (connection, reused). A connection idle longer than
+        ``max_idle`` is replaced rather than risked: the edge closes idle
+        connections, and a request written onto one it just closed fails.
+        """
+        key = (parts.scheme, parts.hostname, parts.port)
+        conn = getattr(self._local, "conn", None)
+        idle = time.monotonic() - getattr(self._local, "last_used", 0.0)
+        if conn is not None and (getattr(self._local, "key", None) != key or idle > max_idle
+                                 or conn.sock is None):
+            self.close()
+            conn = None
+        remaining = max(0.001, deadline - time.monotonic())
+        if conn is not None:
+            conn.sock.settimeout(remaining)
+            return conn, True
+        if parts.scheme == "https":
+            if self._ssl_context is None:
+                self._ssl_context = ssl.create_default_context()
+            conn = http.client.HTTPSConnection(
+                parts.hostname, parts.port, timeout=remaining, context=self._ssl_context
+            )
+        elif parts.scheme == "http":
+            conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=remaining)
+        else:
+            raise SistemoError(f"unsupported URL scheme: {parts.scheme!r}")
+        self._local.conn, self._local.key = conn, key
+        return conn, False
+
+    def _exchange_urllib(
+        self, method: str, url: str, data: bytes | None, headers: dict[str, str], deadline: float
+    ) -> tuple[int, Any, bytes]:
+        """The pre-0.2.9 transport: one new connection per request via urllib."""
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        remaining = max(0.001, deadline - time.monotonic())
+        try:
+            with urllib.request.urlopen(req, timeout=remaining) as resp:
+                return resp.status, resp.headers, _read_by(resp, deadline)
+        except urllib.error.HTTPError as e:
+            # ⚠ e.read() can IncompleteRead the same way resp.read() can.
+            try:
+                raw = _read_by(e, deadline)
+            except (http.client.HTTPException, OSError):
+                raw = b""
+            return e.code, e.headers, raw
 
     def _retry_safe(self, method: str, idempotency_key: str | None) -> bool:
         """Whether replaying this call cannot start a second side effect.

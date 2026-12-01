@@ -307,6 +307,7 @@ a `400`, never a silent override. Every bind and unbind is in the Activity feed
 
 ### 0.2.9
 
+- Requests reuse one kept-alive connection per thread instead of opening a new one each time, which saved about 0.25 s on every call after the first (measured: 0.34 s → 0.09 s per request). `sb.run()` makes three or more calls, so commands return noticeably sooner. A configured HTTP(S) proxy is still honoured. A command start is never sent twice: after a dropped connection it is not retried. `Client` can be closed with `close()` or used as `with Client() as c:`.
 - `run()` and `wait()` on a command recheck after 0.1 s, then 0.2, 0.4 and so on up to `poll_interval` (1 s). A command that finishes in milliseconds no longer waits up to a second for its result; long-running commands are still checked once per `poll_interval`.
 - Rate-limit waits default to 120 seconds (`rate_limit_wait=`, seconds, default 120; was 60). A burst of 100 creates against the 1/s machine limit queues for about 80 seconds, so with the old default one create in a 10-way burst could still raise `RateLimitError`. Pass a smaller value to fail faster.
 

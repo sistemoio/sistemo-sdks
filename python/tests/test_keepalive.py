@@ -1,0 +1,144 @@
+"""Kept-alive connections (0.2.9).
+
+Before 0.2.9 every request opened a new connection: ~0.2 s of DNS + TCP + TLS
+each time through the edge, and sb.run() makes three or more requests. These
+tests run a real HTTP/1.1 server and count what actually reaches it.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+from sistemo import Client, SistemoError
+
+
+class _State:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.connections = 0
+        self.requests: list[tuple[str, str]] = []
+        # Close the connection after a response WITHOUT saying so, the way an
+        # edge drops an idle keep-alive connection.
+        self.drop_after_response = False
+        # Receive a POST, then drop the connection without answering: the
+        # case where a replay would run the command a second time.
+        self.post_vanishes = False
+
+
+def _server(state: _State) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_a):
+            return
+
+        def setup(self):
+            super().setup()
+            with state.lock:
+                state.connections += 1
+
+        def _answer(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            with state.lock:
+                state.requests.append((self.command, self.path))
+            if self.command == "POST" and state.post_vanishes:
+                self.close_connection = True
+                return
+            body = json.dumps({"ok": True, "path": self.path}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+            if state.drop_after_response:
+                self.close_connection = True
+
+        do_GET = _answer
+        do_POST = _answer
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+class KeepAliveTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.state = _State()
+        self.srv = _server(self.state)
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        self.client = Client(api_key="k", base_url=f"http://127.0.0.1:{self.srv.server_port}", max_retries=2)
+        self.addCleanup(self.client.close)
+
+    def test_requests_share_one_connection(self) -> None:
+        for _ in range(5):
+            self.assertTrue(self.client.request("GET", "/v1/x")["ok"])
+        self.assertEqual(len(self.state.requests), 5)
+        self.assertEqual(self.state.connections, 1, "each request opened its own connection")
+
+    def test_a_dropped_connection_is_replaced_for_a_safe_call(self) -> None:
+        self.state.drop_after_response = True
+        self.client.request("GET", "/v1/a")
+        self.assertTrue(self.client.request("GET", "/v1/b")["ok"])
+        self.assertEqual([p for _, p in self.state.requests], ["/v1/a", "/v1/b"])
+
+    def test_an_unsafe_post_is_never_sent_twice_on_a_kept_connection(self) -> None:
+        """⚠ A POST without an Idempotency-Key (a command start) is never
+        replayed after the connection drops: the server may have received it
+        and started the command. The caller gets a connection error instead."""
+        self.client.request("GET", "/v1/a")  # the POST below goes on a kept connection
+        self.state.post_vanishes = True
+        with self.assertRaises(SistemoError) as cm:
+            self.client.request("POST", "/v1/machines/m/execs", {"script": "x"})
+        self.assertIn("connection error", str(cm.exception))
+        posts = [r for r in self.state.requests if r[0] == "POST"]
+        self.assertEqual(len(posts), 1, "an unsafe POST reached the server twice")
+
+    def test_a_dropped_connection_replays_a_post_with_an_idempotency_key(self) -> None:
+        self.state.drop_after_response = True
+        self.client.request("GET", "/v1/a")
+        out = self.client.request("POST", "/v1/machines", {"name": "x"}, idempotency_key="k-1")
+        self.assertTrue(out["ok"])
+        self.assertEqual([r for r in self.state.requests if r[0] == "POST"], [("POST", "/v1/machines")])
+
+    def test_threads_do_not_share_a_connection(self) -> None:
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                for _ in range(10):
+                    self.client.request("GET", "/v1/x")
+            except BaseException as e:  # noqa: BLE001 — collected and asserted below
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(self.state.requests), 80)
+        self.assertLessEqual(self.state.connections, 8)
+
+    def test_a_configured_proxy_is_still_used(self) -> None:
+        """urllib honours HTTP(S)_PROXY; a raw connection would silently skip a
+        corporate proxy. With one configured, requests go through it (here the
+        test server plays the proxy and receives the absolute URL)."""
+        port = self.srv.server_port
+        env = {"http_proxy": f"http://127.0.0.1:{port}", "HTTP_PROXY": f"http://127.0.0.1:{port}", "no_proxy": "", "NO_PROXY": ""}
+        with mock.patch.dict(os.environ, env):
+            c = Client(api_key="k", base_url="http://api.example.invalid", max_retries=0)
+            out = c.request("GET", "/v1/x")
+        self.assertEqual(out["path"], "http://api.example.invalid/v1/x")
+
+
+if __name__ == "__main__":
+    unittest.main()
