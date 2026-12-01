@@ -305,6 +305,12 @@ a `400`, never a silent override. Every bind and unbind is in the Activity feed
 
 ## Changelog
 
+### 0.2.8
+
+- `start(exec_id=...)` with an id you chose: if the connection drops before the API answers, it now raises `ExecStartUnconfirmed` carrying that id. It used to look the id up and could return an earlier job that had used the same id, as if it were this command. Poll the id (`sb.job(e.exec_id)`) to find out what happened. `run()` and `start()` without an id are unchanged: the id they generate cannot belong to anything else, so they still look it up.
+- `exec_id=""` raises `InvalidArgumentError` instead of being treated as "generate one".
+- `Sandbox.connect("")` raises `InvalidArgumentError` (a `SistemoError`, as before).
+
 ### 0.2.7
 
 - A `409 exec_id_in_use` for an id the SDK generated itself (you did not pass one) now returns that command's job instead of raising. A fresh id cannot belong to anyone else, so the 409 means this same start reached the machine twice; the command is running. An id you choose still raises on reuse, as in 0.2.5.

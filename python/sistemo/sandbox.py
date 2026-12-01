@@ -194,7 +194,7 @@ class Sandbox:
         A missing machine is :class:`~sistemo.errors.NotFoundError`.
         """
         if not machine_id:
-            raise SistemoError("machine id is required")
+            raise InvalidArgumentError("machine id is required")
         c = client or Client(api_key=api_key, base_url=base_url)
         rec = c.request("GET", f"/v1/machines/{_seg(machine_id)}")
         mid = rec.get("id") if isinstance(rec, dict) else None
@@ -288,6 +288,10 @@ class Sandbox:
         POST is recovered the same way: GET that id (404 retried briefly),
         never re-POST.
         """
+        if exec_id is not None and exec_id == "":
+            # "" used to mean "mint one" here and "send it" in JS. Neither is a
+            # choice anyone makes on purpose: refuse it, before anything is sent.
+            raise InvalidArgumentError("exec_id must not be empty — omit it to have one generated")
         return self._start(script, timeout, exec_id or str(uuid.uuid4()), env, cwd,
                            minted=exec_id is None)
 
@@ -349,6 +353,18 @@ class Sandbox:
             # Connection / timeout / invalid JSON. The POST is not retried
             # (no Idempotency-Key); the minted id is how we find out whether
             # the guest accepted it.
+            # ⚠ Only for an id THIS SDK minted. A caller-chosen id may already
+            # name an older job (a reused id): looking it up returned that job as
+            # if it were this start, and the new command — which may never have
+            # run — was reported finished. Say it may be running, with the id.
+            if not minted:
+                raise ExecStartUnconfirmed(
+                    503,
+                    "connection dropped while starting; the command may be running",
+                    None,
+                    {"exec_id": eid},
+                    request_id=getattr(e, "request_id", None) or getattr(self._client, "last_request_id", None),
+                ) from e
             return self._job_after_unconfirmed_start(eid, e)
         return Job(self, rec)
 

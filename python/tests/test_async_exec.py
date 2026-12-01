@@ -53,6 +53,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.endswith("/execs"):
             SCENE.setdefault("starts", []).append(body.get("exec_id"))
             SCENE.setdefault("start_bodies", []).append(body)
+            if SCENE.get("start_drop"):
+                # The POST arrived and the reply is lost: close without answering.
+                self.close_connection = True
+                self.connection.shutdown(2)
+                return None
             if SCENE.get("start_raw"):
                 # A proxy's answer: not JSON, not the API's error shape.
                 status, raw_body = SCENE["start_raw"]
@@ -340,6 +345,39 @@ class AsyncExecTest(unittest.TestCase):
         with self.assertRaises(InvalidArgumentError) as cm:
             sb.start("x")
         self.assertNotIsInstance(cm.exception, ExecStartUnconfirmed)
+        self.assertFalse(SCENE.get("starts"))
+
+    def test_a_lost_start_with_a_caller_chosen_id_never_returns_an_older_job(self):
+        """⚠ A caller-chosen id may already name an older job. After a dropped
+        start the SDK looked that id up and returned the OLD finished job as if
+        it were this command, which may never have run. It must say the command
+        may be running, with the id, and not look it up."""
+        SCENE["start_drop"] = True
+        SCENE["job"] = job_rec("succeeded", 0, exec_id="caller-chosen-1")
+        sb = self.sandbox()
+        with self.assertRaises(ExecStartUnconfirmed) as cm:
+            sb.start("echo NEW", exec_id="caller-chosen-1")
+        self.assertEqual(cm.exception.exec_id, "caller-chosen-1")
+        self.assertFalse(SCENE.get("gets"), "must not look a caller-chosen id up")
+        self.assertEqual(len(SCENE.get("starts", [])), 1)
+
+    def test_a_lost_start_with_a_minted_id_is_looked_up(self):
+        """Counter-guard: an id the SDK minted belongs to nobody else, so the
+        lookup is safe and run() recovers the job."""
+        SCENE["start_drop"] = True
+        SCENE["job"] = job_rec("succeeded", 0)
+        SCENE["pages"] = [page(0, b"ok\n", True)]
+        sb = self.sandbox()
+        r = sb.run("echo hi")
+        self.assertEqual(r.exit_code, 0)
+        self.assertTrue(SCENE.get("gets"))
+
+    def test_an_empty_exec_id_is_refused_before_sending(self):
+        from sistemo.errors import InvalidArgumentError
+
+        sb = self.sandbox()
+        with self.assertRaises(InvalidArgumentError):
+            sb.start("x", exec_id="")
         self.assertFalse(SCENE.get("starts"))
 
     def test_start_refused_409s_do_not_get(self):
