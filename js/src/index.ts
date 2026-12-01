@@ -44,7 +44,6 @@ export class SistemoError extends Error {}
 export class InvalidArgumentError extends SistemoError {
   constructor(message: string) {
     super(message);
-    this.name = "InvalidArgumentError";
   }
 }
 
@@ -95,7 +94,6 @@ export class APIError extends SistemoError {
     extra?: { retryAfter?: number; requestId?: string },
   ) {
     super(`[${status}] ${detail}${code ? ` (${code})` : ""}`);
-    this.name = "APIError";
     this.status = status;
     this.detail = detail;
     this.code = code;
@@ -1507,6 +1505,20 @@ interface JobRecord {
  * not the command's. The handle stays valid; poll it again later.
  */
 export class JobTimeout extends SistemoError {}
+
+// Every error reports its own class in `e.name` (and so in logs and stack
+// traces): a RateLimitError used to say "APIError", because only the base class
+// set a name. Set on each prototype from a literal string, never from
+// `new.target.name`, so a bundler that minifies class names cannot change it.
+for (const [name, cls] of Object.entries({
+  SistemoError, InvalidArgumentError, APIError, AuthError, QuotaExceededError,
+  InsufficientBalanceError, NotFoundError, RateLimitError, GoneError,
+  AsyncExecUnsupportedError, ExecStartUnconfirmed, TooManyExecsError,
+  ProcessLimitError, DiskFullError, OutOfMemoryError, MachineNotRunningError,
+  MachineTimeout, JobTimeout,
+})) {
+  Object.defineProperty(cls.prototype, "name", { value: name, writable: true, configurable: true });
+}
 
 /**
  * A handle on a command running inside a sandbox.
