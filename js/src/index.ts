@@ -17,7 +17,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the production WAF (Cloudflare) blocks generic
 // library UAs with a 403. Browsers ignore attempts to set User-Agent and send
 // their own (which the WAF allows), so this is a no-op there.
-const USER_AGENT = "@sistemo/sdk/0.2.8";
+const USER_AGENT = "@sistemo/sdk/0.2.9";
 
 /**
  * After a POST /execs whose ACK was lost, GET of the minted id retries 404
@@ -366,7 +366,7 @@ export interface ClientOptions {
   retryMaxBackoffMs?: number;
   /**
    * How long a retry-safe call keeps waiting out 429s (after Retry-After)
-   * before throwing RateLimitError, in ms (default 60000). 429s do not use up
+   * before throwing RateLimitError, in ms (default 120000). 429s do not use up
    * `maxRetries`; with `maxRetries: 0` nothing is retried.
    */
   rateLimitWaitMs?: number;
@@ -409,7 +409,7 @@ export class Client {
     this.maxRetries = opts.maxRetries ?? 2;
     this.retryBackoffMs = opts.retryBackoffMs ?? 400;
     this.retryMaxBackoffMs = opts.retryMaxBackoffMs ?? 8_000;
-    this.rateLimitWaitMs = Math.max(0, opts.rateLimitWaitMs ?? 60_000);
+    this.rateLimitWaitMs = Math.max(0, opts.rateLimitWaitMs ?? 120_000);
   }
 
   /**

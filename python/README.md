@@ -305,6 +305,10 @@ a `400`, never a silent override. Every bind and unbind is in the Activity feed
 
 ## Changelog
 
+### 0.2.9
+
+- Rate-limit waits default to 120 seconds (`rate_limit_wait=`, seconds, default 120; was 60). A burst of 100 creates against the 1/s machine limit queues for about 80 seconds, so with the old default one create in a 10-way burst could still raise `RateLimitError`. Pass a smaller value to fail faster.
+
 ### 0.2.8
 
 - `start(exec_id=...)` with an id you chose: if the connection drops before the API answers, it now raises `ExecStartUnconfirmed` carrying that id. It used to look the id up and could return an earlier job that had used the same id, as if it were this command. Poll the id (`sb.job(e.exec_id)`) to find out what happened. `run()` and `start()` without an id are unchanged: the id they generate cannot belong to anything else, so they still look it up.

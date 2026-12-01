@@ -223,7 +223,7 @@ class Client:
         max_retries: int = 2,
         retry_backoff: float = 0.4,
         retry_max_backoff: float = 8.0,
-        rate_limit_wait: float = 60.0,
+        rate_limit_wait: float = 120.0,
     ):
         self.api_key = api_key or os.environ.get("SISTEMO_API_KEY")
         if not self.api_key:
