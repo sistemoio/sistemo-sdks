@@ -303,7 +303,35 @@ At most 16 per machine. Passing `env=` with the same name as a bound secret is
 a `400`, never a silent override. Every bind and unbind is in the Activity feed
 (names only).
 
+## Files
+
+`sb.files` reads and writes files in a **running** sandbox. A relative path
+starts at `/root`; every transfer is checked with SHA-256.
+
+```python
+sb.files.mkdir("/work", parents=True)
+sb.files.write_text("/work/in.csv", "a,b\n1,2\n")
+sb.run("python3 /work/job.py")
+data = sb.files.read_bytes("/work/out.parquet")
+
+sb.files.write_bytes("/work/lock", b"", if_absent=True)   # PreconditionFailedError if it exists
+for f in sb.files.iter("/work", depth=2):
+    print(f.path, f.size, f.mode)
+sb.files.remove("/work", recursive=True)
+```
+
+Also `stat`, `exists`, `list`, `rename`, `chmod`, and the names `read`, `write`,
+`make_dir` and `get_info`. Missing files raise an error that is also Python's own
+`FileNotFoundError`. A write appears complete or not at all, and is retried
+safely; `remove` is never retried. Reads and writes hold the whole file in
+memory.
+
 ## Changelog
+
+### 0.3.0
+
+- New: `sb.files` — read, write, list, move and remove files in a running sandbox, with SHA-256 checks and `if_absent` / `if_sha256` conditions. Needs file access to be enabled for your account.
+- `machine_disk_full` is also exported as `MachineDiskFullError` and `NotEnoughSpaceError`.
 
 ### 0.2.9
 

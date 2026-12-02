@@ -311,7 +311,32 @@ At most 16 per machine. Passing `env` with the same name as a bound secret is
 a `400`, never a silent override. Every bind and unbind is in the Activity feed
 (names only).
 
+## Files
+
+`sb.files` reads and writes files in a **running** sandbox. A relative path
+starts at `/root`; every transfer is checked with SHA-256.
+
+```ts
+await sb.files.mkdir("/work", { parents: true });
+await sb.files.writeText("/work/in.csv", "a,b\n1,2\n");
+await sb.run("python3 /work/job.py");
+const data = await sb.files.readBytes("/work/out.parquet");
+
+await sb.files.writeBytes("/work/lock", new Uint8Array(), { ifAbsent: true }); // PreconditionFailedError if it exists
+for await (const f of sb.files.iter("/work", { depth: 2 })) console.log(f.path, f.size, f.mode);
+await sb.files.remove("/work", { recursive: true });
+```
+
+Also `stat`, `exists`, `list`, `rename`, `chmod`, and the names `read`, `write`,
+`makeDir` and `getInfo`. A missing file throws `FileNotFoundError`. A write
+appears complete or not at all, and is retried safely; `remove` is never retried.
+Reads and writes hold the whole file in memory.
+
 ## Changelog
+
+### 0.3.0
+
+- New: `sb.files` — read, write, list, move and remove files in a running sandbox, with SHA-256 checks and `ifAbsent` / `ifSha256` conditions. Needs file access to be enabled for your account.
 
 ### 0.2.9
 

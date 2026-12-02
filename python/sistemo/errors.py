@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import builtins
+
 
 class SistemoError(Exception):
     """Base class for every error raised by this SDK."""
@@ -190,6 +192,57 @@ class MachineTimeout(SistemoError):
     """
 
 
+class FileNotFoundError(NotFoundError, builtins.FileNotFoundError):  # noqa: A001
+    """404 ``file_not_found`` — nothing at that path in the sandbox.
+
+    Also Python's own ``FileNotFoundError``, so a plain ``except`` catches it. A
+    missing *machine* is a plain :class:`NotFoundError`.
+    """
+
+
+class FileExistsError(APIError, builtins.FileExistsError):  # noqa: A001
+    """409 ``file_exists``. Also Python's own ``FileExistsError``."""
+
+
+class IsADirectoryError(APIError, builtins.IsADirectoryError):  # noqa: A001
+    """409 ``is_directory``. Also Python's own ``IsADirectoryError``."""
+
+
+class NotADirectoryError(APIError, builtins.NotADirectoryError):  # noqa: A001
+    """409 ``not_directory``. Also Python's own ``NotADirectoryError``."""
+
+
+class FileTooLargeError(APIError):
+    """413 ``file_too_large`` — a file may be at most 5 GiB."""
+
+
+class PreconditionFailedError(APIError):
+    """412 — ``if_absent`` or ``if_sha256`` did not hold. Nothing was changed."""
+
+
+class FileIntegrityError(SistemoError):
+    """The bytes do not match their SHA-256."""
+
+
+class FileChangedError(SistemoError):
+    """The file kept changing while it was being read."""
+
+
+#: 409 ``machine_disk_full``, under the names file code looks for.
+MachineDiskFullError = DiskFullError
+NotEnoughSpaceError = DiskFullError
+
+# By `code`: these share their status with unrelated errors.
+_FILE_ERRORS = {
+    "file_not_found": FileNotFoundError,
+    "file_exists": FileExistsError,
+    "is_directory": IsADirectoryError,
+    "not_directory": NotADirectoryError,
+    "file_too_large": FileTooLargeError,
+    "precondition_failed": PreconditionFailedError,
+}
+
+
 def api_error(
     status: int,
     detail: str,
@@ -201,6 +254,8 @@ def api_error(
 ) -> APIError:
     """Map an HTTP status to the most specific APIError subclass."""
     kw = {"retry_after": retry_after, "request_id": request_id}
+    if code in _FILE_ERRORS:
+        return _FILE_ERRORS[code](status, detail, code, body, **kw)
     # 403 is two different things, told apart by `code` — never by the status.
     if status == 403 and code == "quota_exceeded":
         return QuotaExceededError(status, detail, code, body, **kw)

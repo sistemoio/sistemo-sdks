@@ -298,6 +298,8 @@ class Client:
         headers: Mapping[str, str] | None = None,
         idempotency_key: str | None = None,
         max_retries: int | None = None,
+        _raw: bytes | None = None,
+        _want_raw: bool = False,
     ) -> Any:
         """HTTP JSON request with optional retries.
 
@@ -330,7 +332,8 @@ class Client:
         while True:
             try:
                 return self._once(
-                    method_u, path, body, headers=hdrs, idempotency_key=idempotency_key
+                    method_u, path, body, headers=hdrs, idempotency_key=idempotency_key,
+                    raw_body=_raw, want_raw=_want_raw,
                 )
             except APIError as e:
                 if retries == 0 or not self._should_retry_http(
@@ -371,15 +374,17 @@ class Client:
         *,
         headers: Mapping[str, str] | None,
         idempotency_key: str | None,
+        raw_body: bytes | None = None,
+        want_raw: bool = False,
     ) -> Any:
-        data = json.dumps(body).encode("utf-8") if body is not None else None
+        data = json.dumps(body).encode("utf-8") if body is not None else raw_body
         hdrs: dict[str, str] = {
             "Authorization": f"Bearer {self.api_key}",
             "Accept": "application/json",
             "User-Agent": USER_AGENT,
         }
         if data is not None:
-            hdrs["Content-Type"] = "application/json"
+            hdrs["Content-Type"] = "application/json" if body is not None else "application/octet-stream"
         if idempotency_key:
             hdrs["Idempotency-Key"] = idempotency_key
         if headers:
@@ -405,7 +410,7 @@ class Client:
             # reset, DNS failure, TLS failure (OSError): all connection-class.
             raise SistemoError(f"connection error: {e}") from e
         if status < 400:
-            return _json_object(raw)
+            return (resp_headers, raw) if want_raw else _json_object(raw)
         detail, code, parsed = "request failed", None, None
         try:
             parsed = json.loads(raw)
@@ -558,9 +563,10 @@ class Client:
         guest accepted the start would re-run the script if we retried. The
         caller-minted exec_id makes a replay a 409, which is safe — and still
         contradicts "exec starts are never retried". GET/HEAD/OPTIONS/DELETE
-        and POSTs that opted into idempotency may retry.
+        and POSTs that opted into idempotency may retry. So may PUT: its one use
+        is a file part, which the API never writes twice.
         """
-        if method in ("GET", "HEAD", "OPTIONS", "DELETE"):
+        if method in ("GET", "HEAD", "OPTIONS", "DELETE", "PUT"):
             return True
         return bool(idempotency_key)
 

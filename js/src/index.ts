@@ -17,7 +17,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the production WAF (Cloudflare) blocks generic
 // library UAs with a 403. Browsers ignore attempts to set User-Agent and send
 // their own (which the WAF allows), so this is a no-op there.
-const USER_AGENT = "@sistemo/sdk/0.2.9";
+const USER_AGENT = "@sistemo/sdk/0.3.0";
 
 /**
  * After a POST /execs whose ACK was lost, GET of the minted id retries 404
@@ -228,6 +228,37 @@ function jobUnaccountable(e: unknown): boolean {
   );
 }
 
+/**
+ * 404 `file_not_found` — nothing at that path in the sandbox. A missing machine
+ * is a plain {@link NotFoundError}.
+ */
+export class FileNotFoundError extends NotFoundError {}
+/** 409 `file_exists`. */
+export class FileExistsError extends APIError {}
+/** 409 `is_directory`. */
+export class IsADirectoryError extends APIError {}
+/** 409 `not_directory`. */
+export class NotADirectoryError extends APIError {}
+/** 413 `file_too_large` — a file may be at most 5 GiB. */
+export class FileTooLargeError extends APIError {}
+/** 412 — `ifAbsent` or `ifSha256` did not hold. Nothing was changed. */
+export class PreconditionFailedError extends APIError {}
+/** The bytes do not match their SHA-256. */
+export class FileIntegrityError extends SistemoError {}
+/** The file kept changing while it was being read. */
+export class FileChangedError extends SistemoError {}
+
+// By `code`: these share their status with unrelated errors. Null prototype, so
+// a code like "constructor" finds nothing.
+const FILE_ERRORS: Record<string, typeof APIError | undefined> = Object.assign(Object.create(null), {
+  file_not_found: FileNotFoundError,
+  file_exists: FileExistsError,
+  is_directory: IsADirectoryError,
+  not_directory: NotADirectoryError,
+  file_too_large: FileTooLargeError,
+  precondition_failed: PreconditionFailedError,
+});
+
 function apiError(
   status: number,
   detail: string,
@@ -235,6 +266,8 @@ function apiError(
   body?: Record<string, unknown>,
   extra?: { retryAfter?: number; requestId?: string },
 ): APIError {
+  const fileError = code ? FILE_ERRORS[code] : undefined;
+  if (fileError) return new fileError(status, detail, code, body, extra);
   // 403 is two different things, told apart by `code` — never by the status.
   if (status === 403 && code === "quota_exceeded") return new QuotaExceededError(status, detail, code, body, extra);
   if (status === 402) return new InsufficientBalanceError(status, detail, code, body, extra);
@@ -379,6 +412,16 @@ export interface RequestOptions {
   idempotencyKey?: string;
   /** Override client maxRetries for this call. */
   maxRetries?: number;
+  /** @internal Send these bytes as the body instead of JSON. */
+  rawBody?: Uint8Array;
+  /** @internal Resolve to a {@link RawResponse} instead of parsed JSON. */
+  wantRaw?: boolean;
+}
+
+/** @internal */
+interface RawResponse {
+  headers: Headers;
+  data: Uint8Array;
 }
 
 /** Low-level API client. Most users want {@link Sandbox} instead. */
@@ -488,13 +531,15 @@ export class Client {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     let res: Response;
-    let text: string;
+    let text = "";
+    let data: Uint8Array | undefined;
     try {
       const headers: Record<string, string> = {
         Authorization: `Bearer ${this.#apiKey}`,
         Accept: "application/json",
         "User-Agent": USER_AGENT,
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(opts.rawBody ? { "Content-Type": "application/octet-stream" } : {}),
         ...(opts.headers ?? {}),
       };
       if (opts.idempotencyKey) {
@@ -503,13 +548,14 @@ export class Client {
       res = await fetch(this.baseUrl + path, {
         method,
         headers,
-        body: body !== undefined ? JSON.stringify(body) : undefined,
+        body: opts.rawBody ? (opts.rawBody as BodyInit) : body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
       });
       // ⚠ Keep the abort live through the body read. Clearing it when fetch()
       // resolves (headers only) left a hung body waiting on Node's default
       // undici bodyTimeout — 300 s. That is the slow-response hang.
-      text = await res.text();
+      if (opts.wantRaw && res.ok) data = new Uint8Array(await res.arrayBuffer());
+      else text = await res.text();
     } catch (e) {
       throw new SistemoError(`connection error: ${(e as Error).message}`);
     } finally {
@@ -536,6 +582,7 @@ export class Client {
       if (!requestId) requestId = res.headers.get("X-Request-Id") ?? this.lastRequestId;
       throw apiError(res.status, detail, code, body, { retryAfter, requestId: requestId ?? undefined });
     }
+    if (data) return { headers: res.headers, data } as T;
     // ⚠ JSON.parse after a 2xx used to sit outside the fetch try/catch, so a
     // proxy HTML 200 leaked SyntaxError — not a SistemoError, and GET did not
     // retry. A 200 whose body is `null` or an array is the same class of lie:
@@ -559,7 +606,8 @@ export class Client {
    * accepted the start would re-run the script if we retried.
    */
   private retrySafe(method: string, idempotencyKey?: string): boolean {
-    if (method === "GET" || method === "HEAD" || method === "OPTIONS" || method === "DELETE") {
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS" || method === "DELETE" || method === "PUT") {
+      // PUT's one use is a file part, which the API never writes twice.
       return true;
     }
     return Boolean(idempotencyKey);
@@ -890,6 +938,279 @@ type MachineRecord = {
   secrets?: string[];
 };
 
+/** One file, directory or link in a sandbox. */
+export interface FileInfo {
+  path: string;
+  name: string;
+  type: "file" | "dir" | "symlink" | "other";
+  size: number;
+  /** Octal text, like "0644". */
+  mode: string;
+  owner: string;
+  group: string;
+  /** RFC 3339. */
+  mtime: string;
+  symlink_target?: string;
+  /** Set after a write. */
+  sha256?: string;
+  /** Changes whenever the file does. */
+  version?: string;
+}
+
+export interface WriteFileOptions {
+  /** Refuse to replace anything. */
+  ifAbsent?: boolean;
+  /** Replace only a file with this SHA-256. */
+  ifSha256?: string;
+  /** Octal text, like "0755". */
+  mode?: string;
+}
+
+/**
+ * Size of one PUT, and how often a read starts over when the file changes
+ * underneath it. Tests make the part small.
+ */
+export const fileTransfer = { partBytes: 8 << 20, readTries: 3 };
+
+async function sha256Hex(data: Uint8Array): Promise<string> {
+  let subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    // Node 18 has no global crypto. The name is a variable so that bundlers for
+    // the browser, which has one, do not try to resolve it.
+    const mod = "node:crypto";
+    subtle = ((await import(mod)) as { webcrypto: Crypto }).webcrypto.subtle;
+  }
+  const digest = new Uint8Array(await subtle.digest("SHA-256", data as BufferSource));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Files in a **running** sandbox — `sb.files`.
+ *
+ * ```ts
+ * await sb.files.writeText("/work/in.csv", "a,b\n1,2\n");
+ * await sb.run("python3 /work/job.py");
+ * const data = await sb.files.readBytes("/work/out.parquet");
+ * ```
+ *
+ * A relative path starts at `/root`. Every transfer is checked with SHA-256. On a
+ * stopped sandbox each call throws {@link MachineNotRunningError}.
+ */
+export class SandboxFiles {
+  /** @internal */
+  constructor(
+    private readonly client: Client,
+    private readonly id: () => string,
+  ) {}
+
+  private url(suffix: string, query: Record<string, string | number | boolean | undefined> = {}): string {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(query)) {
+      // ⚠ A lone surrogate would be sent as U+FFFD: a different file.
+      if (typeof v === "string" && /[\ud800-\udfff]/u.test(v)) throw new InvalidArgumentError(`${k} must be valid text`);
+      if (v !== undefined && v !== false) q.set(k, String(v));
+    }
+    const s = q.toString();
+    const base = `/v1/machines/${seg(this.id())}/files` + suffix;
+    return s ? `${base}?${s}` : base;
+  }
+
+  /**
+   * Write a file. It appears complete or not at all. The directory must exist
+   * (see {@link mkdir}). `ifAbsent` and `ifSha256` throw
+   * {@link PreconditionFailedError} when they do not hold.
+   */
+  async writeBytes(path: string, data: Uint8Array, opts: WriteFileOptions = {}): Promise<FileInfo> {
+    if (!(data instanceof Uint8Array)) {
+      throw new InvalidArgumentError("data must be a Uint8Array — use writeText for a string");
+    }
+    if (opts.ifSha256 === "") {
+      // An empty value would reach the API as "no precondition".
+      throw new InvalidArgumentError("ifSha256 must not be empty — omit it to write unconditionally");
+    }
+    const uploadId = newIdempotencyKey();
+    let offset = 0;
+    for (;;) {
+      const part = data.subarray(offset, offset + fileTransfer.partBytes);
+      const final = offset + part.length === data.length;
+      // Safe to retry: the same bytes at the same offset of the same upload_id
+      // are never written twice.
+      const out = await this.client.request<{ file: FileInfo | null }>(
+        "PUT",
+        this.url("/content", {
+          path, upload_id: uploadId, offset, final,
+          if_absent: opts.ifAbsent, if_sha256: opts.ifSha256, mode: opts.mode,
+        }),
+        undefined,
+        { rawBody: part },
+      );
+      offset += part.length;
+      if (!final) continue;
+      if (!out.file || out.file.sha256 !== (await sha256Hex(data))) {
+        throw new FileIntegrityError(`${path}: the file written does not have the hash of the data sent`);
+      }
+      return out.file;
+    }
+  }
+
+  /** {@link writeBytes} with UTF-8 text. */
+  writeText(path: string, text: string, opts: WriteFileOptions = {}): Promise<FileInfo> {
+    return this.writeBytes(path, new TextEncoder().encode(text), opts);
+  }
+
+  /**
+   * Read a whole file into memory. A file that changes while it is read is read
+   * again from the start; one that keeps changing throws
+   * {@link FileChangedError} rather than returning a mix of two versions.
+   */
+  async readBytes(path: string, opts: { expectedSha256?: string } = {}): Promise<Uint8Array> {
+    for (let i = 0; i < fileTransfer.readTries; i++) {
+      const data = await this.readOnce(path);
+      if (!data) continue;
+      if (opts.expectedSha256 !== undefined && (await sha256Hex(data)) !== opts.expectedSha256.toLowerCase()) {
+        throw new FileIntegrityError(`${path} does not have the expected sha256`);
+      }
+      return data;
+    }
+    throw new FileChangedError(`${path} kept changing while it was read`);
+  }
+
+  /** The file, or undefined when it changed between two pages. */
+  private async readOnce(path: string): Promise<Uint8Array | undefined> {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    let version: string | null | undefined;
+    for (;;) {
+      const { headers, data } = await this.client.request<RawResponse>(
+        "GET", this.url("/content", { path, offset: size }), undefined, { wantRaw: true },
+      );
+      const truncated = headers.get("X-File-Truncated");
+      const sum = headers.get("X-Chunk-SHA256");
+      // ⚠ Without these headers it cannot be known whether the file ends here.
+      if ((truncated !== "true" && truncated !== "false") || !sum) {
+        throw new SistemoError("invalid file response: headers are missing");
+      }
+      if ((await sha256Hex(data)) !== sum) {
+        throw new FileIntegrityError(`${path}: the bytes received do not match their sha256`);
+      }
+      const v = headers.get("X-File-Version");
+      if (version !== undefined && v !== version) return undefined;
+      version = v;
+      chunks.push(data);
+      size += data.length;
+      if (truncated === "false") break;
+      if (data.length === 0) throw new SistemoError("invalid file response: more bytes announced but none sent");
+    }
+    if (chunks.length === 1) return chunks[0];
+    const out = new Uint8Array(size);
+    let at = 0;
+    for (const c of chunks) {
+      out.set(c, at);
+      at += c.length;
+    }
+    return out;
+  }
+
+  /** {@link readBytes} decoded as UTF-8; throws on bytes that are not. */
+  async readText(path: string, opts: { expectedSha256?: string } = {}): Promise<string> {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await this.readBytes(path, opts));
+  }
+
+  /** Describe a path. A symbolic link is described itself, not its target. */
+  stat(path: string): Promise<FileInfo> {
+    return this.client.request("GET", this.url("/stat", { path }));
+  }
+
+  /** Whether anything is at `path`. False only for a missing file: a missing sandbox still throws. */
+  async exists(path: string): Promise<boolean> {
+    try {
+      await this.stat(path);
+      return true;
+    } catch (e) {
+      if (e instanceof FileNotFoundError || e instanceof NotADirectoryError) return false;
+      throw e;
+    }
+  }
+
+  /** One page (up to 1000) of a directory, in name order. {@link iter} walks them all. */
+  async list(
+    path: string,
+    opts: { depth?: number; limit?: number; cursor?: string } = {},
+  ): Promise<{ entries: FileInfo[]; nextCursor: string | null }> {
+    const out = await this.client.request<{ entries?: FileInfo[] | null; next_cursor?: string | null }>(
+      "GET", this.url("", { path, depth: opts.depth, limit: opts.limit, cursor: opts.cursor }),
+    );
+    return { entries: out.entries ?? [], nextCursor: out.next_cursor || null };
+  }
+
+  /** Yield every entry of a directory, following every page. */
+  async *iter(path: string, opts: { depth?: number } = {}): AsyncGenerator<FileInfo> {
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await this.list(path, { ...opts, cursor });
+      yield* page.entries;
+      if (!page.nextCursor || page.nextCursor === cursor) return;
+      cursor = page.nextCursor;
+    }
+  }
+
+  /** Create a directory. With `parents`, an existing one is fine. */
+  mkdir(path: string, opts: { parents?: boolean; mode?: string } = {}): Promise<FileInfo> {
+    return this.client.request("POST", this.url("/mkdir"), { path, parents: opts.parents ?? false, mode: opts.mode });
+  }
+
+  /**
+   * Remove a file, or a directory with everything in it.
+   *
+   * ⚠ Never retried: if the answer was lost, a second try could remove a file
+   * created at that path since.
+   */
+  async remove(path: string, opts: { recursive?: boolean } = {}): Promise<void> {
+    await this.client.request("DELETE", this.url("", { path, recursive: opts.recursive }), undefined, { maxRetries: 0 });
+  }
+
+  /** Move a file or directory. Both paths must be on the same disk. */
+  rename(from: string, to: string, opts: { overwrite?: boolean } = {}): Promise<FileInfo> {
+    return this.client.request("POST", this.url("/rename"), { from, to, overwrite: opts.overwrite ?? false });
+  }
+
+  /** Change mode (octal text), owner or group. */
+  chmod(path: string, change: { mode?: string; owner?: string; group?: string }): Promise<FileInfo> {
+    return this.client.request("POST", this.url("/chmod"), { path, mode: change.mode, owner: change.owner, group: change.group });
+  }
+
+  // --- names other sandbox SDKs use ---
+
+  /** {@link readText}, or {@link readBytes} with `{ format: "bytes" }`. */
+  read(path: string, opts?: { format?: "text" }): Promise<string>;
+  read(path: string, opts: { format: "bytes" }): Promise<Uint8Array>;
+  read(path: string, opts: { format?: "text" | "bytes" } = {}): Promise<string | Uint8Array> {
+    return opts.format === "bytes" ? this.readBytes(path) : this.readText(path);
+  }
+
+  /** {@link writeText} or {@link writeBytes}, by the type of `data`. */
+  write(path: string, data: string | Uint8Array): Promise<FileInfo> {
+    return typeof data === "string" ? this.writeText(path, data) : this.writeBytes(path, data);
+  }
+
+  /** Create a directory and its parents. False if it already exists. */
+  async makeDir(path: string): Promise<boolean> {
+    if (await this.exists(path)) return false;
+    try {
+      await this.mkdir(path, { parents: true });
+      return true;
+    } catch (e) {
+      if (e instanceof FileExistsError) return false;
+      throw e;
+    }
+  }
+
+  /** {@link stat}. */
+  getInfo(path: string): Promise<FileInfo> {
+    return this.stat(path);
+  }
+}
+
 /**
  * The secrets bound to a machine — by NAME; values are never readable.
  * Changes apply to the machine's next command. Secrets are created and
@@ -964,6 +1285,8 @@ export class Sandbox {
   allow: string[] = [];
   /** Secrets bound to this machine (names). */
   readonly secrets: SandboxSecrets;
+  /** Read and write files in this sandbox while it runs. */
+  readonly files: SandboxFiles;
   private readonly client: Client;
 
   private constructor(client: Client, id: string, state: string, rootVolumeId = "") {
@@ -971,6 +1294,7 @@ export class Sandbox {
     this.id = id;
     this.state = state;
     this.rootVolumeId = rootVolumeId;
+    this.files = new SandboxFiles(client, () => this.id);
     this.secrets = new SandboxSecrets(async (bind, unbind) => {
       this.applyMachine(
         await this.client.request<MachineRecord>("POST", `/v1/machines/${seg(this.id)}/secrets`, { bind, unbind }),
@@ -1519,6 +1843,8 @@ for (const [name, cls] of Object.entries({
   AsyncExecUnsupportedError, ExecStartUnconfirmed, TooManyExecsError,
   ProcessLimitError, DiskFullError, OutOfMemoryError, MachineNotRunningError,
   MachineTimeout, JobTimeout,
+  FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, FileTooLargeError,
+  PreconditionFailedError, FileIntegrityError, FileChangedError,
 })) {
   Object.defineProperty(cls.prototype, "name", { value: name, writable: true, configurable: true });
 }
