@@ -339,6 +339,8 @@ sb.files.download_dir("/work/out", "./out")           # unpacked safely
 for r in sb.files.write_many([("/work/a", b"1"), ("/work/b", b"2")]):
     if not r.ok: print(r.path, r.code)                # one result per file
 contents = sb.files.read_many(["/work/a", "/work/b"])
+
+link = sb.files.download_url("/work/out.parquet")     # one GET, no API key, 15 minutes
 ```
 
 ## Changelog

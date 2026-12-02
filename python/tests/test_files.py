@@ -119,6 +119,8 @@ class H(BaseHTTPRequestHandler):
                     r["data"] = base64.b64encode(ST.files[op["path"]]).decode()
                 res.append(r)
             return self.out(200, {"results": res})
+        if route == "/url":
+            return self.out(200, {"url": "http://x/" + json.loads(body)["op"] + json.loads(body)["path"], "method": "GET"})
         if self.command == "POST":
             return self.err(409, "file_exists")
         if route == "":
@@ -401,6 +403,39 @@ class FilesTest(unittest.TestCase):
             with self.assertRaises(sistemo.SistemoError, msg=name):
                 self.f.download_dir("/d", os.path.join(base, "a/b"))
             self.assertFalse([f for _, _, fs in os.walk(base) for f in fs], name)
+
+    def serve_archive(self, data):
+        def run(script, timeout=0):
+            ST.files[script.split()[2]] = data
+            return sistemo.ExecResult(0, "", "")
+
+        self.sb.run = run
+
+    def test_an_archive_bomb_is_refused_before_anything_is_written(self):
+        base = self.tmp()
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            m = tarfile.TarInfo("zeros")
+            m.size = 64 << 20
+            tar.addfile(m, io.BytesIO(bytes(64 << 20)))
+        self.serve_archive(buf.getvalue())
+        old, files_mod._DIR_ENTRIES = files_mod._DIR_ENTRIES, 10
+        self.addCleanup(setattr, files_mod, "_DIR_ENTRIES", old)
+        with self.assertRaises(sistemo.SistemoError):
+            self.f.download_dir("/d", os.path.join(base, "out"), max_bytes=32 << 20)
+        many = io.BytesIO()
+        with tarfile.open(fileobj=many, mode="w:gz") as tar:
+            for i in range(11):
+                tar.addfile(tarfile.TarInfo(str(i)))
+        for data in (many.getvalue(), b"not a tar", buf.getvalue()[:-100]):
+            self.serve_archive(data)
+            with self.assertRaises(sistemo.SistemoError):
+                self.f.download_dir("/d", os.path.join(base, "out"))
+        self.assertEqual(os.listdir(base), [])
+
+    def test_signed_urls(self):
+        self.assertEqual(self.f.download_url("/a"), "http://x/download/a")
+        self.assertEqual(self.f.upload_url("/a", expires_in=5), "http://x/upload/a")
 
     def test_bad_arguments_send_nothing(self):
         with self.assertRaises(sistemo.InvalidArgumentError):

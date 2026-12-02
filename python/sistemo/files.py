@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import os
 import shlex
@@ -10,6 +11,7 @@ import tarfile
 import tempfile
 import urllib.parse
 import uuid
+import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
@@ -88,6 +90,11 @@ class BatchResult:
     #: A read's content.
     data: bytes | None = None
 
+
+# What download_dir unpacks at most: the archive comes from code nobody vouches for,
+# and a few MB of gzip can hold terabytes of zeros.
+_DIR_BYTES = 5 << 30
+_DIR_ENTRIES = 100_000
 
 # The API's limits for one batch.
 _BATCH_OPS = 100
@@ -425,13 +432,16 @@ class Files:
             finally:
                 self._forget(remote)
 
-    def download_dir(self, path: str, local_dir: "str | os.PathLike", *, timeout: int = 3600) -> str:
+    def download_dir(
+        self, path: str, local_dir: "str | os.PathLike", *, timeout: int = 3600, max_bytes: int = _DIR_BYTES
+    ) -> str:
         """Download a directory's contents into ``local_dir``; returns the
         archive's SHA-256.
 
         ⚠ The archive comes from the sandbox, so it is unpacked with Python's
         ``data`` filter: nothing is written outside ``local_dir``, no devices, no
-        links leading out. Needs a Python that has that filter (3.12, or a
+        links leading out. An archive holding more than ``max_bytes`` (5 GiB) or
+        100,000 entries is refused before anything is written. Needs a Python that has that filter (3.12, or a
         security release of 3.9 to 3.11).
         """
         if not hasattr(tarfile, "data_filter"):
@@ -444,13 +454,26 @@ class Files:
                 digest = self.download(remote, archive)
             finally:
                 self._forget(remote)
-            os.makedirs(local_dir, exist_ok=True)
-            with tarfile.open(archive, "r:gz") as tar:
-                try:
-                    tar.extractall(local_dir, filter="data")
-                except tarfile.TarError as e:
-                    raise SistemoError(f"refused to unpack the sandbox's archive: {e}") from e
+            try:
+                self._unpack(archive, local_dir, max_bytes)
+            except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as e:
+                raise SistemoError(f"refused to unpack the sandbox's archive: {e}") from e
         return digest
+
+    @staticmethod
+    def _unpack(archive: str, local_dir: "str | os.PathLike", max_bytes: int) -> None:
+        with tarfile.open(archive, "r:gz") as tar:
+            total = 0
+            for n, member in enumerate(tar, 1):
+                # ⚠ Checked before reading on: the next header lies past this
+                # member's data, which has to be decompressed to get there.
+                total += max(member.size, 0)
+                if n > _DIR_ENTRIES or total > max_bytes:
+                    raise SistemoError(
+                        f"refused to unpack the sandbox's archive: more than {max_bytes} bytes or {_DIR_ENTRIES} entries"
+                    )
+            os.makedirs(local_dir, exist_ok=True)
+            tar.extractall(local_dir, filter="data")
 
     def _forget(self, remote: str) -> None:
         try:
@@ -528,6 +551,29 @@ class Files:
         return FileInfo._of(
             self._sb._client.request("POST", self._url("/chmod", {}), {k: v for k, v in body.items() if v is not None})
         )
+
+    # --- signed URLs ---------------------------------------------------------
+
+    def _signed(self, path: str, op: str, expires_in: int) -> str:
+        out = self._sb._client.request(
+            "POST", self._url("/url", {}), {"path": path, "op": op, "expires_in": expires_in}
+        )
+        if not out.get("url"):
+            raise SistemoError("invalid response: no url")
+        return str(out["url"])
+
+    def download_url(self, path: str, expires_in: int = 900) -> str:
+        """A URL that downloads this one file with a plain GET and no API key.
+
+        It works once, for ``expires_in`` seconds (at most 3600), while the
+        sandbox keeps running. Whoever has it can use it, and a program that
+        previews links may spend it.
+        """
+        return self._signed(path, "download", expires_in)
+
+    def upload_url(self, path: str, expires_in: int = 900) -> str:
+        """Like :meth:`download_url`, for one PUT of up to 32 MiB to ``path``."""
+        return self._signed(path, "upload", expires_in)
 
     # --- names other sandbox SDKs use ----------------------------------------
 

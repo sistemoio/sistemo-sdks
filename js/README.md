@@ -345,6 +345,8 @@ await sb.files.uploadDir("./src", "/work/src");       // needs `tar` locally
 await sb.files.downloadDir("/work/out", "./out");     // ./out must not exist; links are refused
 
 for (const r of await sb.files.writeMany([["/work/a", new Uint8Array([1])]])) if (!r.ok) console.log(r.path, r.code);
+
+const link = await sb.files.downloadUrl("/work/out.parquet"); // one GET, no API key, 15 minutes
 ```
 
 ## Changelog

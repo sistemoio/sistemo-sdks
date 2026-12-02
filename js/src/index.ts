@@ -1035,6 +1035,11 @@ async function nodeModule(name: string): Promise<any> {
   }
 }
 
+// What downloadDir unpacks at most: the archive comes from code nobody vouches for,
+// and a few MB of gzip can hold terabytes of zeros.
+const DIR_BYTES = 5 * 2 ** 30;
+const DIR_ENTRIES = 100_000;
+
 const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /**
@@ -1409,19 +1414,40 @@ export class SandboxFiles {
    *
    * ⚠ The archive comes from the sandbox. It is unpacked into a NEW directory, and
    * refused if it holds anything but files and directories, so a link in it cannot
-   * redirect a write. `localDir` must not exist yet.
+   * redirect a write. One holding more than `maxBytes` (5 GiB) or 100,000 entries
+   * is refused before anything is written. `localDir` must not exist yet.
    */
-  async downloadDir(path: string, localDir: string, opts: { timeout?: number } = {}): Promise<string> {
+  async downloadDir(path: string, localDir: string, opts: { timeout?: number; maxBytes?: number } = {}): Promise<string> {
     const fs = await nodeModule("node:fs/promises");
     return this.withArchive(async (local, remote) => {
       await this.remoteTar(`tar -czf ${remote} -C ${shQuote(path)} .`, opts.timeout ?? 3600);
       const digest = await this.download(remote, local);
+      const maxBytes = opts.maxBytes ?? DIR_BYTES;
+      // Counted on the decompressed tar itself, not on sizes it claims.
+      const { createGunzip } = await nodeModule("node:zlib");
+      const { createReadStream } = await nodeModule("node:fs");
+      const { pipeline } = await nodeModule("node:stream/promises");
+      let unpacked = 0;
+      try {
+        await pipeline(createReadStream(local), createGunzip(), async (chunks: AsyncIterable<Uint8Array>) => {
+          for await (const c of chunks) {
+            unpacked += c.length;
+            if (unpacked > maxBytes) throw new Error();
+          }
+        });
+      } catch (e) {
+        const why = unpacked > maxBytes ? `more than ${maxBytes} bytes` : (e as Error).message;
+        throw new SistemoError(`refused to unpack the sandbox's archive: ${why}`);
+      }
       const { execFile } = await nodeModule("node:child_process");
       const listing: string = await new Promise((resolve, reject) =>
         execFile("tar", ["-tvzf", local], { maxBuffer: 256 << 20, env: { LC_ALL: "C", PATH: (globalThis as { process?: { env?: Record<string, string> } }).process?.env?.PATH } },
           (err: Error | null, out: string) => (err ? reject(new SistemoError(`the sandbox's archive is unreadable: ${err.message}`)) : resolve(out))),
       );
       // The first column is the type: "-" a file, "d" a directory.
+      if (listing.split("\n").length - 1 > DIR_ENTRIES) {
+        throw new SistemoError(`refused to unpack the sandbox's archive: more than ${DIR_ENTRIES} entries`);
+      }
       const odd = listing.split("\n").find((l) => l && !/^[-d]/.test(l));
       if (odd) throw new SistemoError(`refused to unpack the sandbox's archive: it holds a link or a special file (${odd.slice(0, 200)})`);
       await fs.mkdir(localDir, { recursive: false });
@@ -1491,6 +1517,28 @@ export class SandboxFiles {
   /** Change mode (octal text), owner or group. */
   chmod(path: string, change: { mode?: string; owner?: string; group?: string }): Promise<FileInfo> {
     return this.client.request("POST", this.url("/chmod"), { path, mode: change.mode, owner: change.owner, group: change.group });
+  }
+
+  // --- signed URLs ---
+
+  private async signed(path: string, op: string, expiresIn: number): Promise<string> {
+    const { url } = await this.client.request<{ url?: string }>("POST", this.url("/url"), { path, op, expires_in: expiresIn });
+    if (!url) throw new SistemoError("invalid response: no url");
+    return url;
+  }
+
+  /**
+   * A URL that downloads this one file with a plain GET and no API key. It works
+   * once, for `expiresIn` seconds (at most 3600), while the sandbox keeps running.
+   * Whoever has it can use it, and a program that previews links may spend it.
+   */
+  downloadUrl(path: string, expiresIn = 900): Promise<string> {
+    return this.signed(path, "download", expiresIn);
+  }
+
+  /** Like {@link downloadUrl}, for one PUT of up to 32 MiB to `path`. */
+  uploadUrl(path: string, expiresIn = 900): Promise<string> {
+    return this.signed(path, "upload", expiresIn);
   }
 
   // --- names other sandbox SDKs use ---

@@ -63,6 +63,7 @@ const server = createServer(async (req, res) => {
       return d.length ? { ...r, data: d.toString("base64") } : r;
     }) });
   }
+  if (route === "/url") { const b = JSON.parse(body); return send(200, { url: `http://x/${b.op}${b.path}` }); }
   if (req.method === "POST") return err(409, "file_exists");
   if (route === "") {
     const names = [...st.files.keys()].sort();
@@ -281,6 +282,23 @@ describe("files", () => {
       await assert.rejects(withTar("", make(cmd)).downloadDir("/d", join(base, "a/b")), sdk.SistemoError, name);
       assert.ok(!existsSync(join(base, "evil")) && !existsSync(join(base, "a/evil")), name);
     }
+  });
+
+  it("refuses an archive bomb before writing anything", async () => {
+    const base = tmp();
+    const r = spawnSync("sh", ["-c", "head -c 67108864 /dev/zero > z && tar -czf a.tgz z"], { cwd: base });
+    assert.equal(r.status, 0);
+    const bomb = readFileSync(join(base, "a.tgz"));
+    const out = join(tmp(), "out");
+    await assert.rejects(withTar("", bomb).downloadDir("/d", out, { maxBytes: 32 << 20 }), /more than/);
+    await assert.rejects(withTar("", Buffer.from("not a tar")).downloadDir("/d", out), sdk.SistemoError);
+    await assert.rejects(withTar("", bomb.subarray(0, bomb.length - 100)).downloadDir("/d", out), sdk.SistemoError);
+    assert.ok(!existsSync(out));
+  });
+
+  it("makes signed URLs", async () => {
+    assert.equal(await f.downloadUrl("/a"), "http://x/download/a");
+    assert.equal(await f.uploadUrl("/a", 5), "http://x/upload/a");
   });
 
   it("refuses bad arguments before sending anything", async () => {
