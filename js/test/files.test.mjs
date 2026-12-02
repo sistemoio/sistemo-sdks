@@ -1,5 +1,9 @@
 /** sb.files against a local mock of the file routes. */
-import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -9,7 +13,7 @@ const PAGE = 1000;
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 let st;
 const reset = () => {
-  st = { files: new Map(), parts: new Map(), puts: [], deletes: 0, fail: [], changing: false, corrupt: false, headers: true, version: 0, gone: false };
+  st = { files: new Map(), parts: new Map(), puts: [], deletes: 0, fail: [], changing: false, corrupt: false, headers: true, version: 0, gone: false, batches: [], room: 4 << 20 };
 };
 const info = (p, withSha) => ({
   path: p, name: p.split("/").pop(), type: "file", size: st.files.get(p).length, mode: "0644",
@@ -42,7 +46,22 @@ const server = createServer(async (req, res) => {
   if (req.method === "DELETE") {
     st.deletes++;
     if (st.fail.length) return err(...st.fail.shift());
+    st.files.delete(q.path);
     return send(204);
+  }
+  if (route === "/batch") {
+    const { ops } = JSON.parse(body);
+    st.batches.push(ops);
+    let room = st.room;
+    return send(200, { results: ops.map((op) => {
+      const r = { path: op.path, ok: true, attempted: true };
+      if (op.op === "write") { st.files.set(op.path, Buffer.from(op.data, "base64")); return r; }
+      const d = st.files.get(op.path);
+      if (!d) return { ...r, ok: false, code: "file_not_found" };
+      if (d.length > room) return { ...r, ok: false, code: "file_too_large" };
+      room -= d.length;
+      return d.length ? { ...r, data: d.toString("base64") } : r;
+    }) });
   }
   if (req.method === "POST") return err(409, "file_exists");
   if (route === "") {
@@ -57,7 +76,7 @@ const server = createServer(async (req, res) => {
   const off = Number(q.offset ?? 0);
   const chunk = d.subarray(off, off + PAGE);
   send(200, chunk, st.headers ? {
-    "X-File-Truncated": String(off + PAGE < d.length), "X-File-Version": `v${st.version}`,
+    "X-File-Truncated": String(off + PAGE < d.length), "X-File-Size": String(d.length), "X-File-Version": `v${st.version}`,
     "X-Chunk-SHA256": st.corrupt ? "0".repeat(64) : sha(chunk),
   } : {});
 });
@@ -146,6 +165,122 @@ describe("files", () => {
     const all = [];
     for await (const e of f.iter("/")) all.push(e.path);
     assert.deepEqual(all, ["/0", "/1", "/2", "/3", "/4"]);
+  });
+
+  const tmp = () => { const d = mkdtempSync(join(tmpdir(), "files-test-")); dirs.push(d); return d; };
+  const dirs = [];
+  after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
+  const smallParts = async (fn) => {
+    const old = sdk.fileTransfer.partBytes;
+    sdk.fileTransfer.partBytes = 100;
+    try { return await fn(); } finally { sdk.fileTransfer.partBytes = old; }
+  };
+
+  it("streams uploads and downloads with progress", () => smallParts(async () => {
+    const d = tmp();
+    for (const n of [0, 100, 2501]) {
+      const data = randomBytes(n);
+      writeFileSync(join(d, "src"), data);
+      let last;
+      assert.equal((await f.upload(join(d, "src"), "/a", { onProgress: (s, t) => { last = [s, t]; } })).size, n);
+      assert.deepEqual(last, [n, n]);
+      assert.equal(await f.download("/a", join(d, "dst")), sha(data));
+      assert.ok(readFileSync(join(d, "dst")).equals(data));
+    }
+    assert.deepEqual(readdirSync(d).sort(), ["dst", "src"]);
+  }));
+
+  it("resumes a stopped upload where it was", () => smallParts(async () => {
+    const src = join(tmp(), "src");
+    const data = randomBytes(450);
+    writeFileSync(src, data);
+    const ac = new AbortController();
+    const stopped = await f.upload(src, "/a", { signal: ac.signal, onProgress: (s) => { if (s === 200) ac.abort(); } }).catch((e) => e);
+    assert.ok(stopped instanceof sdk.TransferCancelled);
+    assert.equal(stopped.offset, 200);
+    assert.equal(st.files.has("/a"), false);
+    st.puts.length = 0;
+    st.fail = [[503, "unavailable"], [503, "unavailable"], [503, "unavailable"]];
+    const again = await f.upload(src, "/a", { resume: stopped }).catch((e) => e);
+    assert.ok(again instanceof sdk.TransferError && again.cause instanceof sdk.APIError);
+    assert.equal((await f.upload(src, "/a", { resume: again })).sha256, sha(data));
+    assert.ok(st.files.get("/a").equals(data));
+    assert.deepEqual([...new Set(st.puts.map((p) => p.offset))], ["200", "300", "400"]);
+    assert.equal(new Set(st.puts.map((p) => p.upload_id)).size, 1);
+    st.fail = [[409, "machine_disk_full"]];
+    await assert.rejects(f.upload(src, "/b"), sdk.DiskFullError); // an answer, not an interruption
+  }));
+
+  it("leaves the old local file when a download fails", async () => {
+    const d = tmp();
+    const dst = join(d, "dst");
+    writeFileSync(dst, "old");
+    st.files.set("/a", Buffer.alloc(3 * PAGE));
+    st.changing = true;
+    await assert.rejects(f.download("/a", dst), sdk.FileChangedError);
+    st.changing = false;
+    await assert.rejects(f.download("/a", dst, { expectedSha256: "0".repeat(64) }), sdk.FileIntegrityError);
+    const ac = new AbortController();
+    await assert.rejects(f.download("/a", dst, { signal: ac.signal, onProgress: () => ac.abort() }), sdk.TransferCancelled);
+    assert.equal(readFileSync(dst, "utf8"), "old");
+    assert.deepEqual(readdirSync(d), ["dst"]);
+  });
+
+  it("splits batches and loses nothing", async () => {
+    const w = await f.writeMany(Array.from({ length: 250 }, (_, i) => [`/${i}`, Uint8Array.of(i)]));
+    assert.ok(w.length === 250 && w.every((r) => r.ok));
+    assert.deepEqual(st.batches.map((b) => b.length), [100, 100, 50]);
+    await f.writeMany([["/big", new Uint8Array(3 << 20).fill(200)]]);
+    const got = await f.readMany([...Array.from({ length: 250 }, (_, i) => `/${i}`), "/none", "/big"]);
+    got.slice(0, 250).forEach((r, i) => assert.deepEqual(r.data, Uint8Array.of(i)));
+    assert.equal(got[250].code, "file_not_found");
+    assert.ok(got[251].data.length === 3 << 20 && got[251].data.every((b) => b === 200));
+    st.room = 10;
+    for (let i = 0; i < 4; i++) st.files.set(`/r${i}`, Buffer.alloc(6));
+    st.files.set("/huge", Buffer.alloc(11));
+    assert.deepEqual((await f.readMany(["/r0", "/r1", "/huge", "/r2", "/r3"])).map((r) => r.ok), [true, true, false, true, true]);
+    assert.deepEqual([await f.writeMany([]), await f.readMany([])], [[], []]);
+    await assert.rejects(f.writeMany([["/x", new Uint8Array((4 << 20) + 1)]]), sdk.InvalidArgumentError);
+  });
+
+  // The sandbox's tar, run here on the mock's files under root.
+  const withTar = (root, override) => new sdk.SandboxFiles(
+    new sdk.Client({ apiKey: "k", baseUrl: `http://127.0.0.1:${server.address().port}` }), () => "m1",
+    async (script) => {
+      if (override) { st.files.set(script.split(" ")[2], override); return { exitCode: 0, stdout: "", stderr: "", lost: false }; }
+      for (const [p, d] of st.files) if (p.startsWith("/var/tmp/")) writeFileSync(p.replace("/var/tmp", root), d);
+      const r = spawnSync("sh", ["-c", script.replaceAll("/var/tmp/", root + "/")], { encoding: "utf8" });
+      for (const n of readdirSync(root)) if (n.startsWith(".sistemo-")) { st.files.set("/var/tmp/" + n, readFileSync(join(root, n))); rmSync(join(root, n)); }
+      return { exitCode: r.status, stdout: r.stdout, stderr: r.stderr, lost: false };
+    });
+
+  it("round-trips a directory and leaves no archive behind", async () => {
+    const [src, root, dst] = [tmp(), tmp(), tmp()];
+    mkdirSync(join(src, "sub dir"));
+    writeFileSync(join(src, "sub dir/é 'q'"), Buffer.from([0, 255]));
+    const t = withTar(root);
+    const there = join(root, "it's here");
+    await t.uploadDir(src, there);
+    await t.downloadDir(there, join(dst, "out"));
+    assert.deepEqual(readFileSync(join(dst, "out/sub dir/é 'q'")), Buffer.from([0, 255]));
+    assert.deepEqual([...st.files.keys()].filter((p) => p.startsWith("/var/tmp/")), []);
+    await assert.rejects(t.downloadDir(root + "/nope", join(dst, "x")), /tar in the sandbox failed/);
+    await assert.rejects(t.downloadDir(there, join(dst, "out")), /EEXIST/);
+  });
+
+  it("refuses a hostile archive and writes nothing outside", async () => {
+    const make = (cmd) => { const d = tmp(); const r = spawnSync("sh", ["-c", cmd], { cwd: d }); assert.equal(r.status, 0, String(r.stderr)); return readFileSync(join(d, "a.tgz")); };
+    for (const [name, cmd] of Object.entries({
+      "link out": "ln -s ../.. esc && tar -czf a.tgz esc",
+      "hard link": "touch x && ln x y && tar -czf a.tgz x y",
+      fifo: "mkfifo p && tar -czf a.tgz p",
+      "dot dot": "mkdir s && touch evil && cd s && tar -P -czf ../a.tgz ../evil",
+    })) {
+      const base = tmp();
+      mkdirSync(join(base, "a"));
+      await assert.rejects(withTar("", make(cmd)).downloadDir("/d", join(base, "a/b")), sdk.SistemoError, name);
+      assert.ok(!existsSync(join(base, "evil")) && !existsSync(join(base, "a/evil")), name);
+    }
   });
 
   it("refuses bad arguments before sending anything", async () => {

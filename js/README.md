@@ -330,13 +330,29 @@ await sb.files.remove("/work", { recursive: true });
 Also `stat`, `exists`, `list`, `rename`, `chmod`, and the names `read`, `write`,
 `makeDir` and `getInfo`. A missing file throws `FileNotFoundError`. A write
 appears complete or not at all, and is retried safely; `remove` is never retried.
-Reads and writes hold the whole file in memory.
+`writeBytes` and
+`readBytes` hold the whole file in memory; these do not (Node, Bun, Deno):
+
+```ts
+const opts = { onProgress: (sent, total) => console.log(sent, total) };
+await sb.files.upload("big.tar", "/work/big.tar", opts).catch((e) => {
+  if (!(e instanceof TransferError)) throw e;         // network, or an aborted signal
+  return sb.files.upload("big.tar", "/work/big.tar", { ...opts, resume: e });
+});
+await sb.files.download("/work/out.parquet", "out.parquet");
+
+await sb.files.uploadDir("./src", "/work/src");       // needs `tar` locally
+await sb.files.downloadDir("/work/out", "./out");     // ./out must not exist; links are refused
+
+for (const r of await sb.files.writeMany([["/work/a", new Uint8Array([1])]])) if (!r.ok) console.log(r.path, r.code);
+```
 
 ## Changelog
 
 ### 0.3.0
 
 - New: `sb.files` — read, write, list, move and remove files in a running sandbox, with SHA-256 checks and `ifAbsent` / `ifSha256` conditions. Needs file access to be enabled for your account.
+- New: `sb.files.upload` / `download` (streamed, with progress, cancel and resume), `writeMany` / `readMany`, `uploadDir` / `downloadDir`.
 
 ### 0.2.9
 

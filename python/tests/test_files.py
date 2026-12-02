@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import builtins
 import hashlib
+import io
 import json
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +36,8 @@ class State:
         self.headers = True
         self.version = 0
         self.gone = False
+        self.batches = []
+        self.batch_room = 4 << 20
 
 
 ST = State()
@@ -93,6 +102,23 @@ class H(BaseHTTPRequestHandler):
                 return self.out(s, b)
             ST.files.pop(p, None)
             return self.out(204)
+        if route == "/batch":
+            ops = json.loads(body)["ops"]
+            ST.batches.append(ops)
+            res, room = [], ST.batch_room
+            for op in ops:
+                r = {"path": op["path"], "ok": True, "attempted": True}
+                if op["op"] == "write":
+                    ST.files[op["path"]] = base64.b64decode(op["data"])
+                elif op["path"] not in ST.files:
+                    r.update(ok=False, code="file_not_found")
+                elif len(ST.files[op["path"]]) > room:
+                    r.update(ok=False, code="file_too_large")
+                else:
+                    room -= len(ST.files[op["path"]])
+                    r["data"] = base64.b64encode(ST.files[op["path"]]).decode()
+                res.append(r)
+            return self.out(200, {"results": res})
         if self.command == "POST":
             return self.err(409, "file_exists")
         if route == "":
@@ -112,6 +138,7 @@ class H(BaseHTTPRequestHandler):
         h = {}
         if ST.headers:
             h = {"X-File-Truncated": "true" if off + PAGE < len(ST.files[p]) else "false",
+                 "X-File-Size": str(len(ST.files[p])),
                  "X-File-Version": f"v{ST.version}",
                  "X-Chunk-SHA256": "0" * 64 if ST.corrupt else hashlib.sha256(chunk).hexdigest()}
         self.out(200, chunk, h)
@@ -224,6 +251,156 @@ class FilesTest(unittest.TestCase):
         page = self.f.list("/")
         self.assertEqual((len(page), page.next_cursor), (2, "2"))
         self.assertEqual([e.path for e in self.f.iter("/")], [f"/{n}" for n in range(5)])
+
+    def tmp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        return d
+
+    def small_parts(self, n=100):
+        old, files_mod._WRITE_PART = files_mod._WRITE_PART, n
+        self.addCleanup(setattr, files_mod, "_WRITE_PART", old)
+
+    def test_upload_and_download_stream_with_progress(self):
+        self.small_parts()
+        d, seen = self.tmp(), []
+        for n in (0, 100, 2501):
+            data = os.urandom(n)
+            src = os.path.join(d, "src")
+            with open(src, "wb") as f:
+                f.write(data)
+            seen.clear()
+            self.assertEqual(self.f.upload(src, "/a", on_progress=lambda s, t: seen.append((s, t))).size, n)
+            self.assertEqual((ST.files["/a"], seen[-1]), (data, (n, n)))
+            self.assertEqual(self.f.download("/a", os.path.join(d, "dst")), hashlib.sha256(data).hexdigest())
+            with open(os.path.join(d, "dst"), "rb") as f:
+                self.assertEqual(f.read(), data)
+        self.assertEqual(sorted(os.listdir(d)), ["dst", "src"])
+
+    def test_a_stopped_upload_resumes_where_it_was(self):
+        self.small_parts()
+        src = os.path.join(self.tmp(), "src")
+        data = os.urandom(450)
+        with open(src, "wb") as f:
+            f.write(data)
+        stop = threading.Event()
+        with self.assertRaises(sistemo.TransferCancelled) as cm:
+            self.f.upload(src, "/a", cancel=stop, on_progress=lambda s, t: s == 200 and stop.set())
+        self.assertEqual(cm.exception.offset, 200)
+        self.assertNotIn("/a", ST.files)
+        ST.puts.clear()
+        ST.fail = [(503, {"code": "unavailable", "detail": "x"})] * 3  # past the client's retries
+        with self.assertRaises(sistemo.TransferError) as cm2:
+            self.f.upload(src, "/a", resume=cm.exception)
+        self.assertEqual(cm2.exception.offset, 200)
+        info = self.f.upload(src, "/a", resume=cm2.exception)
+        self.assertEqual((ST.files["/a"], info.sha256), (data, hashlib.sha256(data).hexdigest()))
+        self.assertEqual({p["offset"] for p in ST.puts}, {"200", "300", "400"})  # nothing sent twice from 0
+        self.assertEqual(len({p["upload_id"] for p in ST.puts}), 1)
+        ST.fail = [(409, {"code": "machine_disk_full", "detail": "x"})]
+        with self.assertRaises(sistemo.NotEnoughSpaceError):  # an answer, not an interruption
+            self.f.upload(src, "/b")
+
+    def test_a_failed_download_leaves_the_old_file(self):
+        d = self.tmp()
+        dst = os.path.join(d, "dst")
+        with open(dst, "w") as f:
+            f.write("old")
+        ST.files["/a"] = b"x" * 3 * PAGE
+        ST.change_every_read = True
+        with self.assertRaises(sistemo.FileChangedError):
+            self.f.download("/a", dst)
+        ST.change_every_read = False
+        with self.assertRaises(sistemo.FileIntegrityError):
+            self.f.download("/a", dst, expected_sha256="0" * 64)
+        stop = threading.Event()
+        with self.assertRaises(sistemo.TransferCancelled):
+            self.f.download("/a", dst, cancel=stop, on_progress=lambda *_: stop.set())
+        with open(dst) as f:
+            self.assertEqual(f.read(), "old")
+        self.assertEqual(os.listdir(d), ["dst"])
+
+    def test_batches_are_split_and_complete(self):
+        r = self.f.write_many([(f"/{i}", bytes([i])) for i in range(250)])
+        self.assertTrue(all(x.ok for x in r) and len(r) == 250)
+        self.assertEqual([len(b) for b in ST.batches], [100, 100, 50])
+        ST.batches.clear()
+        self.f.write_many([("/x", b"a" * (3 << 20)), ("/y", b"b" * (2 << 20))])
+        self.assertEqual([len(b) for b in ST.batches], [1, 1])
+        got = self.f.read_many([f"/{i}" for i in range(250)] + ["/none"])
+        self.assertEqual([x.data for x in got[:250]], [bytes([i]) for i in range(250)])
+        self.assertEqual((got[250].ok, got[250].code, got[250].data), (False, "file_not_found", None))
+        # Files that only lacked room are asked for again; one that never fits is reported.
+        ST.batch_room = 10
+        for i in range(4):
+            ST.files[f"/r{i}"] = bytes([i]) * 6
+        ST.files["/huge"] = b"h" * 11
+        got = self.f.read_many(["/r0", "/r1", "/huge", "/r2", "/r3"])
+        self.assertEqual([x.ok for x in got], [True, True, False, True, True])
+        self.assertEqual(got[2].code, "file_too_large")
+        self.assertEqual((self.f.write_many([]), self.f.read_many([])), ([], []))
+        with self.assertRaises(sistemo.InvalidArgumentError):
+            self.f.write_many([("/x", b"a" * ((4 << 20) + 1))])
+
+    def fake_run(self, root):
+        """Run the sandbox's tar here, on the mock's files, under root."""
+
+        def run(script, timeout=0):
+            script = script.replace("/var/tmp/", root + "/")
+            for p, data in list(ST.files.items()):
+                if p.startswith("/var/tmp/"):
+                    with open(p.replace("/var/tmp", root), "wb") as f:
+                        f.write(data)
+            r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+            for n in os.listdir(root):
+                if n.startswith(".sistemo-"):
+                    with open(os.path.join(root, n), "rb") as f:
+                        ST.files["/var/tmp/" + n] = f.read()
+                    os.unlink(os.path.join(root, n))
+            return sistemo.ExecResult(r.returncode, r.stdout, r.stderr)
+
+        self.sb.run = run
+
+    def test_directories_round_trip(self):
+        src, remote, dst = self.tmp(), self.tmp(), self.tmp()
+        self.fake_run(remote)
+        os.makedirs(os.path.join(src, "sub dir/x"))
+        with open(os.path.join(src, "sub dir/é 'q'"), "wb") as f:
+            f.write(b"\x00\xff")
+        os.symlink("sub dir", os.path.join(src, "link"))
+        there = os.path.join(remote, "it's here")
+        self.f.upload_dir(src, there)
+        self.f.download_dir(there, os.path.join(dst, "out"))
+        with open(os.path.join(dst, "out/link/é 'q'"), "rb") as f:
+            self.assertEqual(f.read(), b"\x00\xff")
+        self.assertFalse([p for p in ST.files if p.startswith("/var/tmp/")], "the archive was left in the sandbox")
+        with self.assertRaises(sistemo.SistemoError):
+            self.f.download_dir(remote + "/nope", dst)
+        with self.assertRaises(sistemo.InvalidArgumentError):
+            self.f.upload_dir(src + "/nope", there)
+
+    def test_a_hostile_archive_cannot_write_outside(self):
+        for name, link in (("../evil", None), ("esc", "../.."), ("dev", "chr")):
+            base = self.tmp()
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                m = tarfile.TarInfo(name)
+                if link == "chr":
+                    m.type = tarfile.CHRTYPE
+                elif link:
+                    m.type, m.linkname = tarfile.SYMTYPE, link
+                tar.addfile(m)
+                if link and link != "chr":
+                    tar.addfile(tarfile.TarInfo("esc/evil"))
+
+            def run(script, timeout=0, data=buf.getvalue()):
+                ST.files[script.split()[2]] = data
+                return sistemo.ExecResult(0, "", "")
+
+            self.sb.run = run
+            with self.assertRaises(sistemo.SistemoError, msg=name):
+                self.f.download_dir("/d", os.path.join(base, "a/b"))
+            self.assertFalse([f for _, _, fs in os.walk(base) for f in fs], name)
 
     def test_bad_arguments_send_nothing(self):
         with self.assertRaises(sistemo.InvalidArgumentError):

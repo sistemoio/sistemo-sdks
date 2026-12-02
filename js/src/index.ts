@@ -245,6 +245,19 @@ export class FileTooLargeError extends APIError {}
 export class PreconditionFailedError extends APIError {}
 /** The bytes do not match their SHA-256. */
 export class FileIntegrityError extends SistemoError {}
+/**
+ * An upload stopped part way. Nothing at the target path has changed. Pass this
+ * error as `resume` to {@link SandboxFiles.upload} to go on from where it stopped,
+ * within an hour. `cause` says why it stopped.
+ */
+export class TransferError extends SistemoError {
+  constructor(message: string, readonly uploadId = "", readonly offset = 0, options?: { cause?: unknown }) {
+    super(message);
+    (this as { cause?: unknown }).cause = options?.cause;
+  }
+}
+/** The `signal` was aborted during a transfer. */
+export class TransferCancelled extends TransferError {}
 /** The file kept changing while it was being read. */
 export class FileChangedError extends SistemoError {}
 
@@ -966,6 +979,64 @@ export interface WriteFileOptions {
   mode?: string;
 }
 
+export interface UploadOptions extends WriteFileOptions {
+  onProgress?: (sent: number, total: number) => void;
+  signal?: AbortSignal;
+  /** The error a stopped upload threw: go on from there. */
+  resume?: TransferError;
+}
+
+export interface DownloadOptions {
+  expectedSha256?: string;
+  /** Starts over if the file in the sandbox changes. */
+  onProgress?: (received: number, total: number) => void;
+  signal?: AbortSignal;
+}
+
+/** One file's outcome in {@link SandboxFiles.writeMany} or {@link SandboxFiles.readMany}. */
+export interface BatchResult {
+  path: string;
+  ok: boolean;
+  /** False when the sandbox stopped answering before this file was tried. */
+  attempted: boolean;
+  /** The API's error code, when not `ok`. */
+  code?: string;
+  detail?: string;
+  sha256?: string;
+  /** A read's content. */
+  data?: Uint8Array;
+}
+
+// The API's limits for one batch.
+const BATCH_OPS = 100;
+const BATCH_BYTES = 4 << 20;
+
+/** The file changed between two pages of a read. */
+class FileChangedMidRead extends Error {}
+
+function toBase64(data: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < data.length; i += 0x8000) s += String.fromCharCode(...data.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+function fromBase64(text: string): Uint8Array {
+  return Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+}
+
+// Node's modules, only for the methods that touch local files. The name is a
+// variable so that bundlers for the browser do not try to resolve it.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function nodeModule(name: string): Promise<any> {
+  try {
+    return await import(name);
+  } catch {
+    throw new SistemoError("local files need Node, Bun or Deno — use writeBytes and readBytes here");
+  }
+}
+
+const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+
 /**
  * Size of one PUT, and how often a read starts over when the file changes
  * underneath it. Tests make the part small.
@@ -1001,6 +1072,7 @@ export class SandboxFiles {
   constructor(
     private readonly client: Client,
     private readonly id: () => string,
+    private readonly run?: (script: string, timeout: number) => Promise<ExecResult>,
   ) {}
 
   private url(suffix: string, query: Record<string, string | number | boolean | undefined> = {}): string {
@@ -1065,24 +1137,38 @@ export class SandboxFiles {
    */
   async readBytes(path: string, opts: { expectedSha256?: string } = {}): Promise<Uint8Array> {
     for (let i = 0; i < fileTransfer.readTries; i++) {
-      const data = await this.readOnce(path);
-      if (!data) continue;
-      if (opts.expectedSha256 !== undefined && (await sha256Hex(data)) !== opts.expectedSha256.toLowerCase()) {
+      const parts: Uint8Array[] = [];
+      let size = 0;
+      try {
+        for await (const { data } of this.chunks(path)) {
+          parts.push(data);
+          size += data.length;
+        }
+      } catch (e) {
+        if (e instanceof FileChangedMidRead) continue;
+        throw e;
+      }
+      const out = new Uint8Array(size);
+      let at = 0;
+      for (const c of parts) {
+        out.set(c, at);
+        at += c.length;
+      }
+      if (opts.expectedSha256 !== undefined && (await sha256Hex(out)) !== opts.expectedSha256.toLowerCase()) {
         throw new FileIntegrityError(`${path} does not have the expected sha256`);
       }
-      return data;
+      return out;
     }
     throw new FileChangedError(`${path} kept changing while it was read`);
   }
 
-  /** The file, or undefined when it changed between two pages. */
-  private async readOnce(path: string): Promise<Uint8Array | undefined> {
-    const chunks: Uint8Array[] = [];
-    let size = 0;
+  /** Verified bytes and the file's size; throws FileChangedMidRead if it changes. */
+  private async *chunks(path: string): AsyncGenerator<{ data: Uint8Array; total: number }> {
+    let offset = 0;
     let version: string | null | undefined;
     for (;;) {
       const { headers, data } = await this.client.request<RawResponse>(
-        "GET", this.url("/content", { path, offset: size }), undefined, { wantRaw: true },
+        "GET", this.url("/content", { path, offset }), undefined, { wantRaw: true },
       );
       const truncated = headers.get("X-File-Truncated");
       const sum = headers.get("X-Chunk-SHA256");
@@ -1094,26 +1180,254 @@ export class SandboxFiles {
         throw new FileIntegrityError(`${path}: the bytes received do not match their sha256`);
       }
       const v = headers.get("X-File-Version");
-      if (version !== undefined && v !== version) return undefined;
+      if (version !== undefined && v !== version) throw new FileChangedMidRead();
       version = v;
-      chunks.push(data);
-      size += data.length;
-      if (truncated === "false") break;
+      offset += data.length;
+      yield { data, total: Number(headers.get("X-File-Size") ?? 0) };
+      if (truncated === "false") return;
       if (data.length === 0) throw new SistemoError("invalid file response: more bytes announced but none sent");
     }
-    if (chunks.length === 1) return chunks[0];
-    const out = new Uint8Array(size);
-    let at = 0;
-    for (const c of chunks) {
-      out.set(c, at);
-      at += c.length;
-    }
-    return out;
   }
 
   /** {@link readBytes} decoded as UTF-8; throws on bytes that are not. */
   async readText(path: string, opts: { expectedSha256?: string } = {}): Promise<string> {
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await this.readBytes(path, opts));
+  }
+
+  // --- local files, streamed (Node, Bun, Deno) ---
+
+  /**
+   * Upload a local file of any size (up to 5 GiB) without loading it.
+   *
+   * When the transfer stops — the network, or `signal` — it throws
+   * {@link TransferError}; pass that back as `resume` to go on from there.
+   * Refusals (a failed condition, a full disk) throw as usual.
+   */
+  async upload(localPath: string, path: string, opts: UploadOptions = {}): Promise<FileInfo> {
+    if (opts.ifSha256 === "") throw new InvalidArgumentError("ifSha256 must not be empty — omit it to write unconditionally");
+    const { open } = await nodeModule("node:fs/promises");
+    const { createHash } = await nodeModule("node:crypto");
+    const uploadId = opts.resume?.uploadId ?? newIdempotencyKey();
+    let offset = opts.resume?.offset ?? 0;
+    const hash = createHash("sha256");
+    const f = await open(localPath, "r");
+    try {
+      const total: number = (await f.stat()).size;
+      if (offset > total) throw new InvalidArgumentError("the local file is now shorter than what was already sent");
+      const readAt = async (pos: number, n: number): Promise<Uint8Array> => {
+        const buf = new Uint8Array(n);
+        for (let got = 0; got < n; ) {
+          const { bytesRead } = await f.read(buf, got, n - got, pos + got);
+          if (bytesRead === 0) throw new InvalidArgumentError("the local file changed while it was being read");
+          got += bytesRead;
+        }
+        return buf;
+      };
+      // The part already sent still counts in the hash.
+      for (let pos = 0; pos < offset; pos += 1 << 20) hash.update(await readAt(pos, Math.min(1 << 20, offset - pos)));
+      for (;;) {
+        if (opts.signal?.aborted) {
+          throw new TransferCancelled(`upload of ${path} cancelled at ${offset} of ${total} bytes`, uploadId, offset);
+        }
+        const part = await readAt(offset, Math.min(fileTransfer.partBytes, total - offset));
+        const final = offset + part.length === total;
+        let out: { file: FileInfo | null };
+        try {
+          out = await this.client.request("PUT", this.url("/content", {
+            path, upload_id: uploadId, offset, final,
+            if_absent: opts.ifAbsent, if_sha256: opts.ifSha256, mode: opts.mode,
+          }), undefined, { rawBody: part });
+        } catch (e) {
+          // A 4xx other than a rate limit is an answer; anything else left the
+          // upload where it was, and it can go on.
+          if (e instanceof InvalidArgumentError || !(e instanceof SistemoError)) throw e;
+          if (e instanceof APIError && e.status >= 400 && e.status < 500 && e.status !== 429) throw e;
+          throw new TransferError(`upload of ${path} stopped at ${offset} of ${total} bytes: ${e.message}`, uploadId, offset, { cause: e });
+        }
+        hash.update(part);
+        offset += part.length;
+        opts.onProgress?.(offset, total);
+        if (!final) continue;
+        if (!out.file || out.file.sha256 !== hash.digest("hex")) {
+          throw new FileIntegrityError(`${path}: the file written does not have the hash of the data sent`);
+        }
+        return out.file;
+      }
+    } finally {
+      await f.close();
+    }
+  }
+
+  /**
+   * Download a file of any size without loading it; resolves to its SHA-256. The
+   * local file appears complete or not at all.
+   */
+  async download(path: string, localPath: string, opts: DownloadOptions = {}): Promise<string> {
+    const fs = await nodeModule("node:fs/promises");
+    const { createHash } = await nodeModule("node:crypto");
+    const tmp = `${localPath}.sistemo-part-${newIdempotencyKey()}`;
+    const f = await fs.open(tmp, "wx");
+    try {
+      let digest: string | undefined;
+      try {
+        for (let i = 0; i < fileTransfer.readTries && digest === undefined; i++) {
+          await f.truncate(0);
+          const hash = createHash("sha256");
+          let got = 0;
+          try {
+            for await (const { data, total } of this.chunks(path)) {
+              if (opts.signal?.aborted) throw new TransferCancelled(`download of ${path} cancelled`);
+              for (let n = 0; n < data.length; ) n += (await f.write(data, n, data.length - n, got + n)).bytesWritten;
+              hash.update(data);
+              got += data.length;
+              opts.onProgress?.(got, total);
+            }
+            digest = hash.digest("hex") as string;
+          } catch (e) {
+            if (!(e instanceof FileChangedMidRead)) throw e;
+          }
+        }
+      } finally {
+        await f.close();
+      }
+      if (digest === undefined) throw new FileChangedError(`${path} kept changing while it was read`);
+      if (opts.expectedSha256 !== undefined && digest !== opts.expectedSha256.toLowerCase()) {
+        throw new FileIntegrityError(`${path} does not have the expected sha256`);
+      }
+      await fs.rename(tmp, localPath);
+      return digest;
+    } catch (e) {
+      await fs.rm(tmp, { force: true });
+      throw e;
+    }
+  }
+
+  // --- many small files ---
+
+  private async batch(ops: { op: "write" | "read"; path: string; data?: string }[]): Promise<BatchResult[]> {
+    const { results } = await this.client.request<{ results?: (Omit<BatchResult, "data"> & { data?: string })[] }>(
+      "POST", this.url("/batch"), { ops },
+    );
+    if (!Array.isArray(results) || results.length !== ops.length) {
+      throw new SistemoError("invalid batch response: not one result per file");
+    }
+    return results.map((r, i) => ({ ...r, data: r.ok && ops[i]!.op === "read" ? fromBase64(r.data ?? "") : undefined }));
+  }
+
+  /**
+   * Write many small files in few requests; one result per file, in order. Not a
+   * transaction: check each `ok`. A file over 4 MiB needs {@link writeBytes}.
+   */
+  async writeMany(files: [path: string, data: Uint8Array][]): Promise<BatchResult[]> {
+    for (const [path, data] of files) {
+      if (data.length > BATCH_BYTES) throw new InvalidArgumentError(`${path} is over 4 MiB — use writeBytes or upload`);
+    }
+    const results: BatchResult[] = [];
+    let ops: { op: "write"; path: string; data: string }[] = [];
+    let size = 0;
+    for (const [path, data] of files) {
+      if (ops.length && (ops.length === BATCH_OPS || size + data.length > BATCH_BYTES)) {
+        results.push(...(await this.batch(ops)));
+        ops = [];
+        size = 0;
+      }
+      ops.push({ op: "write", path, data: toBase64(data) });
+      size += data.length;
+    }
+    if (ops.length) results.push(...(await this.batch(ops)));
+    return results;
+  }
+
+  /**
+   * Read many small files in few requests; one result per file, in order. A file
+   * too large for a batch comes back with code `file_too_large`.
+   */
+  async readMany(paths: string[]): Promise<BatchResult[]> {
+    const results: BatchResult[] = [];
+    let left = [...paths];
+    while (left.length) {
+      const page = await this.batch(left.slice(0, BATCH_OPS).map((path) => ({ op: "read" as const, path })));
+      // A file that only lacked room is asked for again in the next batch. The
+      // first of a batch had all the room there is, so this ends.
+      const full = page.findIndex((r, i) => i > 0 && r.code === "file_too_large");
+      const keep = full < 0 ? page.length : full;
+      results.push(...page.slice(0, keep));
+      left = left.slice(keep);
+    }
+    return results;
+  }
+
+  // --- directories (Node, Bun, Deno, with `tar` installed) ---
+
+  private async remoteTar(script: string, timeout: number): Promise<void> {
+    if (!this.run) throw new SistemoError("directories need a Sandbox");
+    const r = await this.run(script, timeout);
+    if (r.lost || r.exitCode !== 0) {
+      throw new SistemoError(`tar in the sandbox failed (exit ${r.exitCode}): ${r.stderr.trim().slice(-500)}`);
+    }
+  }
+
+  private async localTar(args: string[]): Promise<void> {
+    const { execFile } = await nodeModule("node:child_process");
+    await new Promise<void>((resolve, reject) =>
+      execFile("tar", args, (err: Error | null, _out: string, stderr: string) =>
+        err ? reject(new SistemoError(`tar failed: ${String(stderr || err.message).trim().slice(-500)}`)) : resolve()),
+    );
+  }
+
+  private async withArchive<T>(fn: (local: string, remote: string) => Promise<T>): Promise<T> {
+    const fs = await nodeModule("node:fs/promises");
+    const os = await nodeModule("node:os");
+    const { join } = await nodeModule("node:path");
+    const dir: string = await fs.mkdtemp(join(os.tmpdir(), "sistemo-"));
+    const remote = `/var/tmp/.sistemo-${newIdempotencyKey()}.tar.gz`;
+    try {
+      return await fn(join(dir, "a.tar.gz"), remote);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+      // Already gone, or the sandbox is; it is in /var/tmp either way.
+      await this.remove(remote).catch(() => {});
+    }
+  }
+
+  /**
+   * Upload a directory's contents into `path` (created if missing). Existing files
+   * are overwritten, others are left alone.
+   */
+  async uploadDir(localDir: string, path: string, opts: { timeout?: number } = {}): Promise<void> {
+    await this.withArchive(async (local, remote) => {
+      await this.localTar(["-czf", local, "-C", localDir, "."]);
+      await this.upload(local, remote);
+      const dest = shQuote(path);
+      await this.remoteTar(`mkdir -p -- ${dest} && tar -xzf ${remote} --no-same-owner -C ${dest}`, opts.timeout ?? 3600);
+    });
+  }
+
+  /**
+   * Download a directory's contents into `localDir`; resolves to the archive's
+   * SHA-256.
+   *
+   * ⚠ The archive comes from the sandbox. It is unpacked into a NEW directory, and
+   * refused if it holds anything but files and directories, so a link in it cannot
+   * redirect a write. `localDir` must not exist yet.
+   */
+  async downloadDir(path: string, localDir: string, opts: { timeout?: number } = {}): Promise<string> {
+    const fs = await nodeModule("node:fs/promises");
+    return this.withArchive(async (local, remote) => {
+      await this.remoteTar(`tar -czf ${remote} -C ${shQuote(path)} .`, opts.timeout ?? 3600);
+      const digest = await this.download(remote, local);
+      const { execFile } = await nodeModule("node:child_process");
+      const listing: string = await new Promise((resolve, reject) =>
+        execFile("tar", ["-tvzf", local], { maxBuffer: 256 << 20, env: { LC_ALL: "C", PATH: (globalThis as { process?: { env?: Record<string, string> } }).process?.env?.PATH } },
+          (err: Error | null, out: string) => (err ? reject(new SistemoError(`the sandbox's archive is unreadable: ${err.message}`)) : resolve(out))),
+      );
+      // The first column is the type: "-" a file, "d" a directory.
+      const odd = listing.split("\n").find((l) => l && !/^[-d]/.test(l));
+      if (odd) throw new SistemoError(`refused to unpack the sandbox's archive: it holds a link or a special file (${odd.slice(0, 200)})`);
+      await fs.mkdir(localDir, { recursive: false });
+      await this.localTar(["-xzf", local, "--no-same-owner", "-C", localDir]);
+      return digest;
+    });
   }
 
   /** Describe a path. A symbolic link is described itself, not its target. */
@@ -1294,7 +1608,7 @@ export class Sandbox {
     this.id = id;
     this.state = state;
     this.rootVolumeId = rootVolumeId;
-    this.files = new SandboxFiles(client, () => this.id);
+    this.files = new SandboxFiles(client, () => this.id, (script, timeout) => this.run(script, timeout));
     this.secrets = new SandboxSecrets(async (bind, unbind) => {
       this.applyMachine(
         await this.client.request<MachineRecord>("POST", `/v1/machines/${seg(this.id)}/secrets`, { bind, unbind }),
@@ -1844,7 +2158,7 @@ for (const [name, cls] of Object.entries({
   ProcessLimitError, DiskFullError, OutOfMemoryError, MachineNotRunningError,
   MachineTimeout, JobTimeout,
   FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, FileTooLargeError,
-  PreconditionFailedError, FileIntegrityError, FileChangedError,
+  PreconditionFailedError, FileIntegrityError, FileChangedError, TransferError, TransferCancelled,
 })) {
   Object.defineProperty(cls.prototype, "name", { value: name, writable: true, configurable: true });
 }

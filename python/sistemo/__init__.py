@@ -51,8 +51,10 @@ from .errors import (
     PreconditionFailedError,
     SistemoError,
     TooManyExecsError,
+    TransferCancelled,
+    TransferError,
 )
-from .files import FileInfo, Files
+from .files import BatchResult, FileInfo, Files
 from .jobs import Job, JobTimeout
 from .sandbox import ExecResult, Sandbox
 
@@ -67,6 +69,9 @@ __all__ = [
     "MachineDiskFullError",
     "NotEnoughSpaceError",
     "PreconditionFailedError",
+    "BatchResult",
+    "TransferError",
+    "TransferCancelled",
     "Job",
     "JobTimeout",
     "Client",

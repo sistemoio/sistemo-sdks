@@ -224,6 +224,24 @@ class FileIntegrityError(SistemoError):
     """The bytes do not match their SHA-256."""
 
 
+class TransferError(SistemoError):
+    """An upload stopped part way. Nothing at the target path has changed.
+
+    Pass this exception as ``resume=`` to
+    :meth:`~sistemo.files.Files.upload` to go on from where it stopped, within
+    an hour. ``__cause__`` says why it stopped.
+    """
+
+    def __init__(self, message: str, upload_id: str = "", offset: int = 0):
+        super().__init__(message)
+        self.upload_id = upload_id
+        self.offset = offset
+
+
+class TransferCancelled(TransferError):
+    """The ``cancel`` event was set during a transfer."""
+
+
 class FileChangedError(SistemoError):
     """The file kept changing while it was being read."""
 

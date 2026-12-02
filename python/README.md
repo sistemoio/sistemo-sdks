@@ -323,14 +323,30 @@ sb.files.remove("/work", recursive=True)
 Also `stat`, `exists`, `list`, `rename`, `chmod`, and the names `read`, `write`,
 `make_dir` and `get_info`. Missing files raise an error that is also Python's own
 `FileNotFoundError`. A write appears complete or not at all, and is retried
-safely; `remove` is never retried. Reads and writes hold the whole file in
-memory.
+safely; `remove` is never retried. `write_bytes` and
+`read_bytes` hold the whole file in memory; these do not:
+
+```python
+try:
+    sb.files.upload("big.tar", "/work/big.tar", on_progress=lambda sent, total: print(sent, total))
+except sistemo.TransferError as stopped:              # network, or a cancel event
+    sb.files.upload("big.tar", "/work/big.tar", resume=stopped)
+sb.files.download("/work/out.parquet", "out.parquet")
+
+sb.files.upload_dir("./src", "/work/src")             # tar.gz under the hood
+sb.files.download_dir("/work/out", "./out")           # unpacked safely
+
+for r in sb.files.write_many([("/work/a", b"1"), ("/work/b", b"2")]):
+    if not r.ok: print(r.path, r.code)                # one result per file
+contents = sb.files.read_many(["/work/a", "/work/b"])
+```
 
 ## Changelog
 
 ### 0.3.0
 
 - New: `sb.files` — read, write, list, move and remove files in a running sandbox, with SHA-256 checks and `if_absent` / `if_sha256` conditions. Needs file access to be enabled for your account.
+- New: `sb.files.upload` / `download` (streamed, with progress, cancel and resume), `write_many` / `read_many`, `upload_dir` / `download_dir`.
 - `machine_disk_full` is also exported as `MachineDiskFullError` and `NotEnoughSpaceError`.
 
 ### 0.2.9
