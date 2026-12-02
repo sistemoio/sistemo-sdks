@@ -13,7 +13,7 @@ const PAGE = 1000;
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 let st;
 const reset = () => {
-  st = { files: new Map(), parts: new Map(), puts: [], deletes: 0, fail: [], changing: false, corrupt: false, headers: true, version: 0, gone: false, batches: [], room: 4 << 20 };
+  st = { files: new Map(), parts: new Map(), puts: [], deletes: 0, fail: [], changing: false, corrupt: false, headers: true, version: 0, gone: false, batches: [], dirs: new Set(), missing: undefined, room: 4 << 20 };
 };
 const info = (p, withSha) => ({
   path: p, name: p.split("/").pop(), type: "file", size: st.files.get(p).length, mode: "0644",
@@ -34,6 +34,7 @@ const server = createServer(async (req, res) => {
   if (u.pathname === "/v1/machines/m1") return send(200, { id: "m1", state: "running" });
   if (st.gone) return err(404, "not_found");
   const route = u.pathname.split("/files")[1];
+  if (req.method === "PUT" && st.missing && q.path.startsWith(st.missing)) return err(404, "file_not_found");
   if (req.method === "PUT") {
     st.puts.push({ ...q, n: body.length, type: req.headers["content-type"] });
     const data = Buffer.concat([(st.parts.get(q.upload_id) ?? Buffer.alloc(0)).subarray(0, Number(q.offset)), body]);
@@ -55,6 +56,7 @@ const server = createServer(async (req, res) => {
     let room = st.room;
     return send(200, { results: ops.map((op) => {
       const r = { path: op.path, ok: true, attempted: true };
+      if (op.op === "write" && st.missing && op.path.startsWith(st.missing)) return { ...r, ok: false, code: "file_not_found" };
       if (op.op === "write") { st.files.set(op.path, Buffer.from(op.data, "base64")); return r; }
       const d = st.files.get(op.path);
       if (!d) return { ...r, ok: false, code: "file_not_found" };
@@ -64,7 +66,15 @@ const server = createServer(async (req, res) => {
     }) });
   }
   if (route === "/url") { const b = JSON.parse(body); return send(200, { url: `http://x/${b.op}${b.path}` }); }
-  if (req.method === "POST") return err(409, "file_exists");
+  const dir = (p) => ({ path: p, name: p, type: "dir", size: 0, mode: "0755", owner: "root", group: "root", mtime: "x" });
+  if (route === "/mkdir") {
+    const p = JSON.parse(body).path;
+    if (st.files.has(p) || p === "/d") return err(409, "file_exists");
+    st.dirs.add(p);
+    st.missing = undefined;
+    return send(200, dir(p));
+  }
+  if (route === "/stat" && st.dirs.has(q.path)) return send(200, dir(q.path));
   if (route === "") {
     const names = [...st.files.keys()].sort();
     const start = Number(q.cursor ?? 0);
@@ -95,8 +105,8 @@ describe("files", () => {
   it("round-trips bytes exactly", async () => {
     for (const n of [0, 1, PAGE, PAGE + 1, 5 * PAGE]) {
       const data = Uint8Array.from({ length: n }, (_, i) => i % 256);
-      assert.equal((await f.writeBytes("/w/a b&c=é%+", data)).size, n);
-      assert.deepEqual(new Uint8Array(await f.readBytes("/w/a b&c=é%+")), data);
+      assert.equal((await f.write("/w/a b&c=é%+", data)).size, n);
+      assert.deepEqual(new Uint8Array(await f.read("/w/a b&c=é%+", { format: "bytes" })), data);
     }
     assert.equal(st.puts[0].type, "application/octet-stream");
     await f.write("/t", "﻿héé");
@@ -107,14 +117,14 @@ describe("files", () => {
   it("splits a large write and marks only the last part final", async () => {
     const old = sdk.fileTransfer.partBytes;
     sdk.fileTransfer.partBytes = 100;
-    try { await f.writeBytes("/big", new Uint8Array(250)); } finally { sdk.fileTransfer.partBytes = old; }
+    try { await f.write("/big", new Uint8Array(250)); } finally { sdk.fileTransfer.partBytes = old; }
     assert.deepEqual(st.puts.map((p) => [p.offset, p.n, p.final]), [["0", 100, undefined], ["100", 100, undefined], ["200", 50, "true"]]);
     assert.equal(new Set(st.puts.map((p) => p.upload_id)).size, 1);
   });
 
   it("repeats a write whose answer was lost, with the same upload_id", async () => {
     st.fail = [[503, "unavailable"]];
-    await f.writeBytes("/a", new Uint8Array(3));
+    await f.write("/a", new Uint8Array(3));
     assert.equal(st.puts.length, 2);
     assert.deepEqual(st.puts[0], st.puts[1]);
   });
@@ -129,27 +139,27 @@ describe("files", () => {
   it("reports corruption both ways", async () => {
     st.files.set("/a", Buffer.from("abc"));
     st.corrupt = true;
-    await assert.rejects(f.readBytes("/a"), sdk.FileIntegrityError);
-    await assert.rejects(f.writeBytes("/b", new Uint8Array(3)), sdk.FileIntegrityError);
+    await assert.rejects(f.read("/a", { format: "bytes" }), sdk.FileIntegrityError);
+    await assert.rejects(f.write("/b", new Uint8Array(3)), sdk.FileIntegrityError);
     st.corrupt = false;
-    await assert.rejects(f.readBytes("/a", { expectedSha256: "0".repeat(64) }), sdk.FileIntegrityError);
-    await f.readBytes("/a", { expectedSha256: sha("abc").toUpperCase() });
+    await assert.rejects(f.read("/a", { format: "bytes", expectedSha256: "0".repeat(64) }), sdk.FileIntegrityError);
+    await f.read("/a", { format: "bytes", expectedSha256: sha("abc").toUpperCase() });
   });
 
   it("never mixes two versions, and needs the headers", async () => {
     st.files.set("/a", Buffer.alloc(2 * PAGE));
     st.changing = true;
-    await assert.rejects(f.readBytes("/a"), sdk.FileChangedError);
+    await assert.rejects(f.read("/a", { format: "bytes" }), sdk.FileChangedError);
     st.changing = false;
     st.headers = false;
-    await assert.rejects(f.readBytes("/a"), /headers are missing/);
+    await assert.rejects(f.read("/a", { format: "bytes" }), /headers are missing/);
   });
 
   it("maps errors by code", async () => {
-    await assert.rejects(f.readBytes("/nope"), (e) => e instanceof sdk.FileNotFoundError && e instanceof sdk.NotFoundError && e.status === 404);
-    await assert.rejects(f.mkdir("/d"), sdk.FileExistsError);
+    await assert.rejects(f.read("/nope", { format: "bytes" }), (e) => e instanceof sdk.FileNotFoundError && e instanceof sdk.NotFoundError && e.status === 404);
+    await assert.rejects(f.makeDir("/d"), sdk.FileExistsError);
     st.files.set("/a", Buffer.alloc(0));
-    await assert.rejects(f.writeBytes("/a", new Uint8Array(1), { ifAbsent: true }), sdk.PreconditionFailedError);
+    await assert.rejects(f.write("/a", new Uint8Array(1), { ifAbsent: true }), sdk.PreconditionFailedError);
   });
 
   it("exists() is false only for a missing file", async () => {
@@ -228,20 +238,20 @@ describe("files", () => {
   });
 
   it("splits batches and loses nothing", async () => {
-    const w = await f.writeMany(Array.from({ length: 250 }, (_, i) => [`/${i}`, Uint8Array.of(i)]));
+    const w = await f.writeFiles(Array.from({ length: 250 }, (_, i) => ({ path: `/${i}`, data: Uint8Array.of(i) })));
     assert.ok(w.length === 250 && w.every((r) => r.ok));
     assert.deepEqual(st.batches.map((b) => b.length), [100, 100, 50]);
-    await f.writeMany([["/big", new Uint8Array(3 << 20).fill(200)]]);
-    const got = await f.readMany([...Array.from({ length: 250 }, (_, i) => `/${i}`), "/none", "/big"]);
+    await f.writeFiles([{ path: "/big", data: new Uint8Array(3 << 20).fill(200) }]);
+    const got = await f.readFiles([...Array.from({ length: 250 }, (_, i) => `/${i}`), "/none", "/big"]);
     got.slice(0, 250).forEach((r, i) => assert.deepEqual(r.data, Uint8Array.of(i)));
     assert.equal(got[250].code, "file_not_found");
     assert.ok(got[251].data.length === 3 << 20 && got[251].data.every((b) => b === 200));
     st.room = 10;
     for (let i = 0; i < 4; i++) st.files.set(`/r${i}`, Buffer.alloc(6));
     st.files.set("/huge", Buffer.alloc(11));
-    assert.deepEqual((await f.readMany(["/r0", "/r1", "/huge", "/r2", "/r3"])).map((r) => r.ok), [true, true, false, true, true]);
-    assert.deepEqual([await f.writeMany([]), await f.readMany([])], [[], []]);
-    await assert.rejects(f.writeMany([["/x", new Uint8Array((4 << 20) + 1)]]), sdk.InvalidArgumentError);
+    assert.deepEqual((await f.readFiles(["/r0", "/r1", "/huge", "/r2", "/r3"])).map((r) => r.ok), [true, true, false, true, true]);
+    assert.deepEqual([await f.writeFiles([]), await f.readFiles([])], [[], []]);
+    await assert.rejects(f.writeFiles([{ path: "/x", data: new Uint8Array((4 << 20) + 1) }]), sdk.InvalidArgumentError);
   });
 
   // The sandbox's tar, run here on the mock's files under root.
@@ -296,15 +306,43 @@ describe("files", () => {
     assert.ok(!existsSync(out));
   });
 
+  it("creates missing parents", async () => {
+    st.missing = "/new/";
+    await f.write("/new/deep/a", "1");
+    assert.deepEqual([...st.dirs], ["/new/deep"]);
+    st.missing = "/many/";
+    const r = await f.writeFiles([{ path: "/ok", data: "é" }, { path: "/many/a", data: "a" }, { path: "/many/b", data: "b" }]);
+    assert.deepEqual(r.map((x) => [x.path, x.ok]), [["/ok", true], ["/many/a", true], ["/many/b", true]]);
+    st.missing = "/up/";
+    const src = join(tmp(), "s");
+    writeFileSync(src, "x");
+    await f.upload(src, "/up/s");
+    st.missing = "r";
+    await assert.rejects(f.write("relative", ""), sdk.FileNotFoundError); // nothing to create: the error stands
+  });
+
+  it("makeDir tells a new directory, an old one and a file apart", async () => {
+    assert.equal(await f.makeDir("/x/y"), true);
+    assert.equal(await f.makeDir("/x/y"), false);
+    st.files.set("/file", Buffer.alloc(0));
+    await assert.rejects(f.makeDir("/file"), sdk.FileExistsError);
+  });
+
+  it("never repairs text", async () => {
+    await f.write("/bin", Uint8Array.of(255, 0));
+    await assert.rejects(f.read("/bin"), TypeError);
+    await assert.rejects(f.read("/bin", { format: "stream" }), sdk.InvalidArgumentError);
+  });
+
   it("makes signed URLs", async () => {
     assert.equal(await f.downloadUrl("/a"), "http://x/download/a");
     assert.equal(await f.uploadUrl("/a", 5), "http://x/upload/a");
   });
 
   it("refuses bad arguments before sending anything", async () => {
-    await assert.rejects(f.writeBytes("/a", "text"), sdk.InvalidArgumentError);
-    await assert.rejects(f.writeBytes("/a", new Uint8Array(1), { ifSha256: "" }), sdk.InvalidArgumentError);
-    await assert.rejects(f.writeBytes("/\udcff", new Uint8Array(1)), sdk.InvalidArgumentError);
+    await assert.rejects(f.write("/a", 5), sdk.InvalidArgumentError);
+    await assert.rejects(f.write("/a", new Uint8Array(1), { ifSha256: "" }), sdk.InvalidArgumentError);
+    await assert.rejects(f.write("/\udcff", new Uint8Array(1)), sdk.InvalidArgumentError);
     assert.equal(st.puts.length, 0);
   });
 });

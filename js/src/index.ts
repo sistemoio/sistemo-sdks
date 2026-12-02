@@ -993,7 +993,7 @@ export interface DownloadOptions {
   signal?: AbortSignal;
 }
 
-/** One file's outcome in {@link SandboxFiles.writeMany} or {@link SandboxFiles.readMany}. */
+/** One file's outcome in {@link SandboxFiles.writeFiles} or {@link SandboxFiles.readFiles}. */
 export interface BatchResult {
   path: string;
   ok: boolean;
@@ -1031,7 +1031,7 @@ async function nodeModule(name: string): Promise<any> {
   try {
     return await import(name);
   } catch {
-    throw new SistemoError("local files need Node, Bun or Deno — use writeBytes and readBytes here");
+    throw new SistemoError("local files need Node, Bun or Deno — use write and read here");
   }
 }
 
@@ -1039,6 +1039,12 @@ async function nodeModule(name: string): Promise<any> {
 // and a few MB of gzip can hold terabytes of zeros.
 const DIR_BYTES = 5 * 2 ** 30;
 const DIR_ENTRIES = 100_000;
+
+/** The directory part of a path, "" when there is none to create. */
+function parentOf(path: string): string {
+  const p = path.replace(/\/+$/, "");
+  return p.slice(0, Math.max(0, p.lastIndexOf("/")));
+}
 
 const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
@@ -1064,9 +1070,9 @@ async function sha256Hex(data: Uint8Array): Promise<string> {
  * Files in a **running** sandbox — `sb.files`.
  *
  * ```ts
- * await sb.files.writeText("/work/in.csv", "a,b\n1,2\n");
+ * await sb.files.write("/work/in.csv", "a,b\n1,2\n");
  * await sb.run("python3 /work/job.py");
- * const data = await sb.files.readBytes("/work/out.parquet");
+ * const data = await sb.files.read("/work/out.parquet", { format: "bytes" });
  * ```
  *
  * A relative path starts at `/root`. Every transfer is checked with SHA-256. On a
@@ -1093,18 +1099,33 @@ export class SandboxFiles {
   }
 
   /**
-   * Write a file. It appears complete or not at all. The directory must exist
-   * (see {@link mkdir}). `ifAbsent` and `ifSha256` throw
+   * Write a file: text (as UTF-8) or bytes. It appears complete or not at all.
+   * Missing parent directories are created. `ifAbsent` and `ifSha256` throw
    * {@link PreconditionFailedError} when they do not hold.
    */
-  async writeBytes(path: string, data: Uint8Array, opts: WriteFileOptions = {}): Promise<FileInfo> {
-    if (!(data instanceof Uint8Array)) {
-      throw new InvalidArgumentError("data must be a Uint8Array — use writeText for a string");
-    }
+  async write(path: string, data: string | Uint8Array, opts: WriteFileOptions = {}): Promise<FileInfo> {
+    const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+    if (!(bytes instanceof Uint8Array)) throw new InvalidArgumentError("data must be a string or a Uint8Array");
     if (opts.ifSha256 === "") {
       // An empty value would reach the API as "no precondition".
       throw new InvalidArgumentError("ifSha256 must not be empty — omit it to write unconditionally");
     }
+    return this.withParents(path, () => this.writeBytes(path, bytes, opts));
+  }
+
+  /** Run write; if the directory is missing, create it and run it once more. */
+  private async withParents<T>(path: string, write: () => Promise<T>): Promise<T> {
+    try {
+      return await write();
+    } catch (e) {
+      const parent = parentOf(path);
+      if (!(e instanceof FileNotFoundError) || !parent) throw e;
+      await this.mkdir(parent);
+    }
+    return write();
+  }
+
+  private async writeBytes(path: string, data: Uint8Array, opts: WriteFileOptions): Promise<FileInfo> {
     const uploadId = newIdempotencyKey();
     let offset = 0;
     for (;;) {
@@ -1130,17 +1151,17 @@ export class SandboxFiles {
     }
   }
 
-  /** {@link writeBytes} with UTF-8 text. */
-  writeText(path: string, text: string, opts: WriteFileOptions = {}): Promise<FileInfo> {
-    return this.writeBytes(path, new TextEncoder().encode(text), opts);
-  }
-
   /**
-   * Read a whole file into memory. A file that changes while it is read is read
+   * Read a whole file into memory, as UTF-8 text or with `{ format: "bytes" }`.
+   * Text that is not UTF-8 throws; nothing is replaced. A file that changes while it is read is read
    * again from the start; one that keeps changing throws
    * {@link FileChangedError} rather than returning a mix of two versions.
    */
-  async readBytes(path: string, opts: { expectedSha256?: string } = {}): Promise<Uint8Array> {
+  read(path: string, opts?: { format?: "text"; expectedSha256?: string }): Promise<string>;
+  read(path: string, opts: { format: "bytes"; expectedSha256?: string }): Promise<Uint8Array>;
+  async read(path: string, opts: { format?: "text" | "bytes"; expectedSha256?: string } = {}): Promise<string | Uint8Array> {
+    const format = opts.format ?? "text";
+    if (format !== "text" && format !== "bytes") throw new InvalidArgumentError('format must be "text" or "bytes"');
     for (let i = 0; i < fileTransfer.readTries; i++) {
       const parts: Uint8Array[] = [];
       let size = 0;
@@ -1162,7 +1183,7 @@ export class SandboxFiles {
       if (opts.expectedSha256 !== undefined && (await sha256Hex(out)) !== opts.expectedSha256.toLowerCase()) {
         throw new FileIntegrityError(`${path} does not have the expected sha256`);
       }
-      return out;
+      return format === "bytes" ? out : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(out);
     }
     throw new FileChangedError(`${path} kept changing while it was read`);
   }
@@ -1194,11 +1215,6 @@ export class SandboxFiles {
     }
   }
 
-  /** {@link readBytes} decoded as UTF-8; throws on bytes that are not. */
-  async readText(path: string, opts: { expectedSha256?: string } = {}): Promise<string> {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await this.readBytes(path, opts));
-  }
-
   // --- local files, streamed (Node, Bun, Deno) ---
 
   /**
@@ -1210,6 +1226,10 @@ export class SandboxFiles {
    */
   async upload(localPath: string, path: string, opts: UploadOptions = {}): Promise<FileInfo> {
     if (opts.ifSha256 === "") throw new InvalidArgumentError("ifSha256 must not be empty — omit it to write unconditionally");
+    return this.withParents(path, () => this.uploadOnce(localPath, path, opts));
+  }
+
+  private async uploadOnce(localPath: string, path: string, opts: UploadOptions): Promise<FileInfo> {
     const { open } = await nodeModule("node:fs/promises");
     const { createHash } = await nodeModule("node:crypto");
     const uploadId = opts.resume?.uploadId ?? newIdempotencyKey();
@@ -1321,16 +1341,34 @@ export class SandboxFiles {
 
   /**
    * Write many small files in few requests; one result per file, in order. Not a
-   * transaction: check each `ok`. A file over 4 MiB needs {@link writeBytes}.
+   * transaction: check each `ok`. Missing parent directories are created. A file
+   * over 4 MiB needs {@link write} or {@link upload}.
    */
-  async writeMany(files: [path: string, data: Uint8Array][]): Promise<BatchResult[]> {
-    for (const [path, data] of files) {
-      if (data.length > BATCH_BYTES) throw new InvalidArgumentError(`${path} is over 4 MiB — use writeBytes or upload`);
+  async writeFiles(files: { path: string; data: string | Uint8Array }[]): Promise<BatchResult[]> {
+    const items = files.map((f) => ({ path: f.path, data: typeof f.data === "string" ? new TextEncoder().encode(f.data) : f.data }));
+    for (const f of items) {
+      if (f.data.length > BATCH_BYTES) throw new InvalidArgumentError(`${f.path} is over 4 MiB — use write or upload`);
     }
+    const results = await this.writeBatches(items);
+    const missing = results.flatMap((r, i) => (r.code === "file_not_found" ? [i] : []));
+    if (missing.length) {
+      for (const parent of new Set(missing.map((i) => parentOf(items[i]!.path)).filter(Boolean))) {
+        // Something in the way: the second try reports it per file.
+        await this.mkdir(parent).catch((e) => {
+          if (!(e instanceof FileExistsError || e instanceof NotADirectoryError)) throw e;
+        });
+      }
+      const again = await this.writeBatches(missing.map((i) => items[i]!));
+      missing.forEach((i, n) => { results[i] = again[n]!; });
+    }
+    return results;
+  }
+
+  private async writeBatches(files: { path: string; data: Uint8Array }[]): Promise<BatchResult[]> {
     const results: BatchResult[] = [];
     let ops: { op: "write"; path: string; data: string }[] = [];
     let size = 0;
-    for (const [path, data] of files) {
+    for (const { path, data } of files) {
       if (ops.length && (ops.length === BATCH_OPS || size + data.length > BATCH_BYTES)) {
         results.push(...(await this.batch(ops)));
         ops = [];
@@ -1347,7 +1385,7 @@ export class SandboxFiles {
    * Read many small files in few requests; one result per file, in order. A file
    * too large for a batch comes back with code `file_too_large`.
    */
-  async readMany(paths: string[]): Promise<BatchResult[]> {
+  async readFiles(paths: string[]): Promise<BatchResult[]> {
     const results: BatchResult[] = [];
     let left = [...paths];
     while (left.length) {
@@ -1457,14 +1495,14 @@ export class SandboxFiles {
   }
 
   /** Describe a path. A symbolic link is described itself, not its target. */
-  stat(path: string): Promise<FileInfo> {
+  getInfo(path: string): Promise<FileInfo> {
     return this.client.request("GET", this.url("/stat", { path }));
   }
 
   /** Whether anything is at `path`. False only for a missing file: a missing sandbox still throws. */
   async exists(path: string): Promise<boolean> {
     try {
-      await this.stat(path);
+      await this.getInfo(path);
       return true;
     } catch (e) {
       if (e instanceof FileNotFoundError || e instanceof NotADirectoryError) return false;
@@ -1494,9 +1532,18 @@ export class SandboxFiles {
     }
   }
 
-  /** Create a directory. With `parents`, an existing one is fine. */
-  mkdir(path: string, opts: { parents?: boolean; mode?: string } = {}): Promise<FileInfo> {
-    return this.client.request("POST", this.url("/mkdir"), { path, parents: opts.parents ?? false, mode: opts.mode });
+  /**
+   * Create a directory and its parents. False if it already exists. A file at that
+   * path throws {@link FileExistsError}.
+   */
+  async makeDir(path: string, opts: { mode?: string } = {}): Promise<boolean> {
+    const existed = await this.exists(path);
+    await this.mkdir(path, opts.mode); // also when it exists: this is what tells a file from a directory
+    return !existed;
+  }
+
+  private async mkdir(path: string, mode?: string): Promise<void> {
+    await this.client.request("POST", this.url("/mkdir"), { path, parents: true, mode });
   }
 
   /**
@@ -1539,37 +1586,6 @@ export class SandboxFiles {
   /** Like {@link downloadUrl}, for one PUT of up to 32 MiB to `path`. */
   uploadUrl(path: string, expiresIn = 900): Promise<string> {
     return this.signed(path, "upload", expiresIn);
-  }
-
-  // --- names other sandbox SDKs use ---
-
-  /** {@link readText}, or {@link readBytes} with `{ format: "bytes" }`. */
-  read(path: string, opts?: { format?: "text" }): Promise<string>;
-  read(path: string, opts: { format: "bytes" }): Promise<Uint8Array>;
-  read(path: string, opts: { format?: "text" | "bytes" } = {}): Promise<string | Uint8Array> {
-    return opts.format === "bytes" ? this.readBytes(path) : this.readText(path);
-  }
-
-  /** {@link writeText} or {@link writeBytes}, by the type of `data`. */
-  write(path: string, data: string | Uint8Array): Promise<FileInfo> {
-    return typeof data === "string" ? this.writeText(path, data) : this.writeBytes(path, data);
-  }
-
-  /** Create a directory and its parents. False if it already exists. */
-  async makeDir(path: string): Promise<boolean> {
-    if (await this.exists(path)) return false;
-    try {
-      await this.mkdir(path, { parents: true });
-      return true;
-    } catch (e) {
-      if (e instanceof FileExistsError) return false;
-      throw e;
-    }
-  }
-
-  /** {@link stat}. */
-  getInfo(path: string): Promise<FileInfo> {
-    return this.stat(path);
   }
 }
 

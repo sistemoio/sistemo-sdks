@@ -13,7 +13,7 @@ import urllib.parse
 import uuid
 import zlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, overload
 
 from ._client import Page, _seg
 from .errors import (
@@ -77,7 +77,7 @@ class FileInfo:
 
 @dataclass(frozen=True)
 class BatchResult:
-    """One file's outcome in :meth:`Files.write_many` or :meth:`Files.read_many`."""
+    """One file's outcome in :meth:`Files.write_files` or :meth:`Files.read_files`."""
 
     path: str
     ok: bool
@@ -110,9 +110,9 @@ class Files:
 
     ::
 
-        sb.files.write_text("/work/in.csv", "a,b\\n1,2\\n")
+        sb.files.write("/work/in.csv", "a,b\\n1,2\\n")
         sb.run("python3 /work/job.py")
-        data = sb.files.read_bytes("/work/out.parquet")
+        data = sb.files.read("/work/out.parquet", format="bytes")
 
     A relative path starts at ``/root``. Every transfer is checked with SHA-256.
     On a stopped sandbox each call raises
@@ -134,27 +134,45 @@ class Files:
 
     # --- write ---------------------------------------------------------------
 
-    def write_bytes(
+    def write(
         self,
         path: str,
-        data: bytes,
+        data: "str | bytes",
         *,
         if_absent: bool = False,
         if_sha256: str | None = None,
         mode: str | None = None,
     ) -> FileInfo:
-        """Write a file. It appears complete or not at all.
+        """Write a file: text (as UTF-8) or bytes. It appears complete or not at all.
 
-        The directory must exist (see :meth:`mkdir`). ``if_absent`` refuses to
+        Missing parent directories are created. ``if_absent`` refuses to
         replace anything, ``if_sha256`` replaces only a file with that hash; both
         raise :class:`~sistemo.errors.PreconditionFailedError`.
         """
-        if not isinstance(data, (bytes, bytearray, memoryview)):
-            raise InvalidArgumentError("data must be bytes — use write_text for a string")
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        elif not isinstance(data, (bytes, bytearray, memoryview)):
+            raise InvalidArgumentError("data must be str or bytes")
         if if_sha256 == "":
             # An empty value would reach the API as "no precondition".
             raise InvalidArgumentError("if_sha256 must not be empty — omit it to write unconditionally")
         view = memoryview(data).cast("B")
+        return self._with_parents(path, lambda: self._write(path, view, if_absent, if_sha256, mode))
+
+    def _with_parents(self, path: str, write: "Callable[[], Any]") -> Any:
+        """Run write; if the directory is missing, create it and run it once more."""
+        try:
+            return write()
+        except FileNotFoundError:
+            parent = path.rstrip("/").rpartition("/")[0]
+            if not parent:
+                raise
+            self._mkdir(parent)
+        return write()
+
+    def _write(
+        self, path: str, view: memoryview, if_absent: bool, if_sha256: "str | None", mode: "str | None"
+    ) -> FileInfo:
         upload_id = str(uuid.uuid4())
         offset = 0
         while True:
@@ -178,19 +196,25 @@ class Files:
             raise FileIntegrityError(f"{path}: the file written does not have the hash of the data sent")
         return info
 
-    def write_text(self, path: str, text: str, **kwargs: Any) -> FileInfo:
-        """:meth:`write_bytes` with UTF-8 text."""
-        return self.write_bytes(path, text.encode("utf-8"), **kwargs)
-
     # --- read ----------------------------------------------------------------
 
-    def read_bytes(self, path: str, *, expected_sha256: str | None = None) -> bytes:
-        """Read a whole file into memory.
+    @overload
+    def read(self, path: str, format: "Literal['text']" = ..., *, expected_sha256: "str | None" = ...) -> str: ...
+
+    @overload
+    def read(self, path: str, format: "Literal['bytes']", *, expected_sha256: "str | None" = ...) -> bytes: ...
+
+    def read(self, path: str, format: str = "text", *, expected_sha256: "str | None" = None) -> "str | bytes":
+        """Read a whole file into memory, as UTF-8 text or with ``format="bytes"``.
+
+        Text that is not UTF-8 raises ``UnicodeDecodeError``; nothing is replaced.
 
         A file that changes while it is read is read again from the start; one
         that keeps changing raises :class:`~sistemo.errors.FileChangedError`
         rather than returning a mix of two versions.
         """
+        if format not in ("text", "bytes"):
+            raise InvalidArgumentError('format must be "text" or "bytes"')
         for _ in range(_READ_TRIES):
             try:
                 data = b"".join(chunk for chunk, _size in self._chunks(path))
@@ -201,7 +225,7 @@ class Files:
             raise FileChangedError(f"{path} kept changing while it was read")
         if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256.lower():
             raise FileIntegrityError(f"{path} does not have the expected sha256")
-        return data
+        return data.decode("utf-8") if format == "text" else data
 
     def _chunks(self, path: str) -> "Iterator[tuple[bytes, int]]":
         """Yield (verified bytes, file size); raises _Changed if the file changes."""
@@ -227,10 +251,6 @@ class Files:
             if not chunk:
                 raise SistemoError("invalid file response: more bytes announced but none sent")
 
-    def read_text(self, path: str, **kwargs: Any) -> str:
-        """:meth:`read_bytes` decoded as UTF-8."""
-        return self.read_bytes(path, **kwargs).decode("utf-8")
-
     # --- local files, streamed -----------------------------------------------
 
     def upload(
@@ -255,6 +275,14 @@ class Files:
         """
         if if_sha256 == "":
             raise InvalidArgumentError("if_sha256 must not be empty — omit it to write unconditionally")
+        return self._with_parents(
+            path, lambda: self._upload(local_path, path, if_absent, if_sha256, mode, on_progress, cancel, resume)
+        )
+
+    def _upload(
+        self, local_path: Any, path: str, if_absent: bool, if_sha256: "str | None", mode: "str | None",
+        on_progress: Any, cancel: Any, resume: "TransferError | None",
+    ) -> FileInfo:
         upload_id = resume.upload_id if resume else str(uuid.uuid4())
         offset = resume.offset if resume else 0
         digest = hashlib.sha256()
@@ -369,19 +397,36 @@ class Files:
             for op, r in zip(ops, out)
         ]
 
-    def write_many(self, files: "list[tuple[str, bytes]]") -> "list[BatchResult]":
-        """Write many small files in few requests; one result per file, in order.
+    def write_files(self, files: "list[dict]") -> "list[BatchResult]":
+        """Write many small files in few requests: ``[{"path": …, "data": …}]``.
 
-        Not a transaction: check each ``ok``. A file over 4 MiB needs
-        :meth:`write_bytes`.
+        One result per file, in order. Not a transaction: check each ``ok``.
+        Missing parent directories are created. A file over 4 MiB needs
+        :meth:`write` or :meth:`upload`.
         """
+        items = []
+        for f in files:
+            data = f["data"].encode("utf-8") if isinstance(f["data"], str) else bytes(f["data"])
+            if len(data) > _BATCH_BYTES:
+                raise InvalidArgumentError(f"{f['path']} is over 4 MiB — use write or upload")
+            items.append((f["path"], data))
+        results = self._write_batches(items)
+        missing = [i for i, r in enumerate(results) if r.code == "file_not_found"]
+        if missing:
+            for parent in sorted({items[i][0].rstrip("/").rpartition("/")[0] for i in missing} - {""}):
+                try:
+                    self._mkdir(parent)
+                except (FileExistsError, NotADirectoryError):
+                    pass  # something in the way: the second try reports it per file
+            for i, r in zip(missing, self._write_batches([items[i] for i in missing])):
+                results[i] = r
+        return results
+
+    def _write_batches(self, items: "list[tuple[str, bytes]]") -> "list[BatchResult]":
         results: list[BatchResult] = []
         ops: list[dict] = []
         size = 0
-        for path, data in files:
-            if len(data) > _BATCH_BYTES:
-                raise InvalidArgumentError(f"{path} is over 4 MiB — use write_bytes or upload")
-        for path, data in files:
+        for path, data in items:
             if ops and (len(ops) == _BATCH_OPS or size + len(data) > _BATCH_BYTES):
                 results += self._batch(ops)
                 ops, size = [], 0
@@ -389,7 +434,7 @@ class Files:
             size += len(data)
         return results + self._batch(ops) if ops else results
 
-    def read_many(self, paths: "list[str]") -> "list[BatchResult]":
+    def read_files(self, paths: "list[str]") -> "list[BatchResult]":
         """Read many small files in few requests; one result per file, in order.
 
         A file too large for a batch comes back with code ``file_too_large``.
@@ -483,7 +528,7 @@ class Files:
 
     # --- look ----------------------------------------------------------------
 
-    def stat(self, path: str) -> FileInfo:
+    def get_info(self, path: str) -> FileInfo:
         """Describe a path. A symbolic link is described itself, not its target."""
         return FileInfo._of(self._sb._client.request("GET", self._url("/stat", {"path": path})))
 
@@ -493,7 +538,7 @@ class Files:
         ⚠ False only for a missing file. A missing sandbox still raises.
         """
         try:
-            self.stat(path)
+            self.get_info(path)
         except (FileNotFoundError, NotADirectoryError):
             return False
         return True
@@ -522,12 +567,20 @@ class Files:
 
     # --- change --------------------------------------------------------------
 
-    def mkdir(self, path: str, *, parents: bool = False, mode: str | None = None) -> FileInfo:
-        """Create a directory. With ``parents``, an existing one is fine."""
-        body: dict = {"path": path, "parents": parents}
+    def make_dir(self, path: str, *, mode: "str | None" = None) -> bool:
+        """Create a directory and its parents. False if it already exists.
+
+        A file at that path raises :class:`~sistemo.errors.FileExistsError`.
+        """
+        existed = self.exists(path)
+        self._mkdir(path, mode)  # also when it exists: this is what tells a file from a directory
+        return not existed
+
+    def _mkdir(self, path: str, mode: "str | None" = None) -> None:
+        body: dict = {"path": path, "parents": True}
         if mode is not None:
             body["mode"] = mode
-        return FileInfo._of(self._sb._client.request("POST", self._url("/mkdir", {}), body))
+        self._sb._client.request("POST", self._url("/mkdir", {}), body)
 
     def remove(self, path: str, *, recursive: bool = False) -> None:
         """Remove a file, or a directory with everything in it.
@@ -574,29 +627,3 @@ class Files:
     def upload_url(self, path: str, expires_in: int = 900) -> str:
         """Like :meth:`download_url`, for one PUT of up to 32 MiB to ``path``."""
         return self._signed(path, "upload", expires_in)
-
-    # --- names other sandbox SDKs use ----------------------------------------
-
-    def read(self, path: str, format: str = "text") -> "str | bytes":
-        """:meth:`read_text`, or :meth:`read_bytes` with ``format="bytes"``."""
-        if format == "text":
-            return self.read_text(path)
-        if format == "bytes":
-            return self.read_bytes(path)
-        raise InvalidArgumentError('format must be "text" or "bytes"')
-
-    def write(self, path: str, data: "str | bytes") -> FileInfo:
-        """:meth:`write_text` or :meth:`write_bytes`, by the type of ``data``."""
-        return self.write_text(path, data) if isinstance(data, str) else self.write_bytes(path, data)
-
-    def make_dir(self, path: str) -> bool:
-        """Create a directory and its parents. False if it already exists."""
-        if self.exists(path):
-            return False
-        try:
-            self.mkdir(path, parents=True)
-        except FileExistsError:
-            return False
-        return True
-
-    get_info = stat

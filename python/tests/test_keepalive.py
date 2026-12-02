@@ -1,6 +1,6 @@
-"""Kept-alive connections (0.2.9).
+"""Kept-alive connections (0.3.0).
 
-Before 0.2.9 every request opened a new connection: ~0.2 s of DNS + TCP + TLS
+Before 0.3.0 every request opened a new connection: ~0.2 s of DNS + TCP + TLS
 each time through the edge, and sb.run() makes three or more requests. These
 tests run a real HTTP/1.1 server and count what actually reaches it.
 """

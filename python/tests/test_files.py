@@ -36,6 +36,8 @@ class State:
         self.headers = True
         self.version = 0
         self.gone = False
+        self.dirs = set()
+        self.missing_dir = None
         self.batches = []
         self.batch_room = 4 << 20
 
@@ -81,6 +83,8 @@ class H(BaseHTTPRequestHandler):
         if ST.gone:
             return self.err(404, "not_found")
         p = q.get("path", "")
+        if self.command == "PUT" and ST.missing_dir and p.startswith(ST.missing_dir):
+            return self.err(404, "file_not_found")
         if self.command == "PUT":
             ST.puts.append({**q, "n": len(body), "type": self.headers["Content-Type"]})
             off = int(q["offset"])
@@ -108,7 +112,9 @@ class H(BaseHTTPRequestHandler):
             res, room = [], ST.batch_room
             for op in ops:
                 r = {"path": op["path"], "ok": True, "attempted": True}
-                if op["op"] == "write":
+                if op["op"] == "write" and ST.missing_dir and op["path"].startswith(ST.missing_dir):
+                    r.update(ok=False, code="file_not_found")
+                elif op["op"] == "write":
                     ST.files[op["path"]] = base64.b64decode(op["data"])
                 elif op["path"] not in ST.files:
                     r.update(ok=False, code="file_not_found")
@@ -121,14 +127,21 @@ class H(BaseHTTPRequestHandler):
             return self.out(200, {"results": res})
         if route == "/url":
             return self.out(200, {"url": "http://x/" + json.loads(body)["op"] + json.loads(body)["path"], "method": "GET"})
-        if self.command == "POST":
-            return self.err(409, "file_exists")
+        if route == "/mkdir":
+            p = json.loads(body)["path"]
+            if p in ST.files or p == "/d":
+                return self.err(409, "file_exists")
+            ST.dirs.add(p)
+            ST.missing_dir = None
+            return self.out(200, {"path": p, "name": p, "type": "dir", "size": 0, "mode": "0755", "owner": "root", "group": "root", "mtime": "x"})
         if route == "":
             names = sorted(ST.files)
             start = int(q.get("cursor") or 0)
             nxt = start + 2
             return self.out(200, {"entries": [self.info(x) for x in names[start:nxt]],
                                   "next_cursor": str(nxt) if nxt < len(names) else None})
+        if route == "/stat" and p in ST.dirs:
+            return self.out(200, {"path": p, "name": p, "type": "dir", "size": 0, "mode": "0755", "owner": "root", "group": "root", "mtime": "x"})
         if p not in ST.files:
             return self.err(404, "file_not_found")
         if route == "/stat":
@@ -171,25 +184,25 @@ class FilesTest(unittest.TestCase):
     def test_round_trip_is_byte_exact(self):
         for n in (0, 1, PAGE, PAGE + 1, 5 * PAGE):
             data = (bytes(range(256)) * (n // 256 + 1))[:n]
-            info = self.f.write_bytes("/w/a b&c=é%", data)
+            info = self.f.write("/w/a b&c=é%", data)
             self.assertEqual(info.size, n)
-            self.assertEqual(self.f.read_bytes("/w/a b&c=é%"), data)
+            self.assertEqual(self.f.read("/w/a b&c=é%", "bytes"), data)
         self.assertEqual(ST.puts[0]["type"], "application/octet-stream")
-        self.f.write_text("/t", "héé")
+        self.f.write("/t", "héé")
         self.assertEqual(self.f.read("/t"), "héé")
         self.assertEqual(self.f.read("/t", format="bytes"), "héé".encode())
 
     def test_a_large_write_is_split_and_only_the_last_part_is_final(self):
         old, files_mod._WRITE_PART = files_mod._WRITE_PART, 100
         self.addCleanup(setattr, files_mod, "_WRITE_PART", old)
-        self.f.write_bytes("/big", b"x" * 250)
+        self.f.write("/big", b"x" * 250)
         self.assertEqual([(p["offset"], p["n"], p.get("final")) for p in ST.puts],
                          [("0", 100, None), ("100", 100, None), ("200", 50, "true")])
         self.assertEqual(len({p["upload_id"] for p in ST.puts}), 1)
 
     def test_a_lost_answer_to_a_write_is_repeated_with_the_same_upload_id(self):
         ST.fail = [(503, {"code": "unavailable", "detail": "x"})]
-        self.f.write_bytes("/a", b"abc")
+        self.f.write("/a", b"abc")
         self.assertEqual(len(ST.puts), 2)
         self.assertEqual(ST.puts[0], ST.puts[1])
 
@@ -205,37 +218,37 @@ class FilesTest(unittest.TestCase):
         ST.files["/a"] = b"abc"
         ST.corrupt = True
         with self.assertRaises(sistemo.FileIntegrityError):
-            self.f.read_bytes("/a")
+            self.f.read("/a", "bytes")
         with self.assertRaises(sistemo.FileIntegrityError):
-            self.f.write_bytes("/b", b"abc")
+            self.f.write("/b", b"abc")
         ST.corrupt = False
         with self.assertRaises(sistemo.FileIntegrityError):
-            self.f.read_bytes("/a", expected_sha256="0" * 64)
-        self.assertEqual(self.f.read_bytes("/a", expected_sha256=hashlib.sha256(b"abc").hexdigest().upper()), b"abc")
+            self.f.read("/a", "bytes", expected_sha256="0" * 64)
+        self.assertEqual(self.f.read("/a", "bytes", expected_sha256=hashlib.sha256(b"abc").hexdigest().upper()), b"abc")
 
     def test_a_changing_file_is_never_returned_mixed(self):
         ST.files["/a"] = b"x" * (2 * PAGE)
         ST.change_every_read = True
         with self.assertRaises(sistemo.FileChangedError):
-            self.f.read_bytes("/a")
+            self.f.read("/a", "bytes")
 
     def test_missing_headers_are_not_the_end_of_the_file(self):
         ST.files["/a"] = b"abc"
         ST.headers = False
         with self.assertRaises(sistemo.SistemoError):
-            self.f.read_bytes("/a")
+            self.f.read("/a", "bytes")
 
     def test_errors_are_pythons_own_too(self):
         with self.assertRaises(builtins.FileNotFoundError) as cm:
-            self.f.read_bytes("/nope")
+            self.f.read("/nope", "bytes")
         self.assertIsInstance(cm.exception, NotFoundError)
         self.assertEqual((cm.exception.status, cm.exception.code), (404, "file_not_found"))
         self.assertIn("[404]", str(cm.exception))
         with self.assertRaises(builtins.FileExistsError):
-            self.f.mkdir("/d")
+            self.f.make_dir("/d")
         ST.files["/a"] = b""
         with self.assertRaises(sistemo.PreconditionFailedError):
-            self.f.write_bytes("/a", b"x", if_absent=True)
+            self.f.write("/a", b"x", if_absent=True)
         self.assertNotIn("FileNotFoundError", sistemo.__all__)
         self.assertIs(sistemo.errors.api_error(409, "x", "machine_disk_full").__class__, sistemo.NotEnoughSpaceError)
 
@@ -323,13 +336,13 @@ class FilesTest(unittest.TestCase):
         self.assertEqual(os.listdir(d), ["dst"])
 
     def test_batches_are_split_and_complete(self):
-        r = self.f.write_many([(f"/{i}", bytes([i])) for i in range(250)])
+        r = self.f.write_files([{"path": f"/{i}", "data": bytes([i])} for i in range(250)])
         self.assertTrue(all(x.ok for x in r) and len(r) == 250)
         self.assertEqual([len(b) for b in ST.batches], [100, 100, 50])
         ST.batches.clear()
-        self.f.write_many([("/x", b"a" * (3 << 20)), ("/y", b"b" * (2 << 20))])
+        self.f.write_files([{"path": "/x", "data": b"a" * (3 << 20)}, {"path": "/y", "data": b"b" * (2 << 20)}])
         self.assertEqual([len(b) for b in ST.batches], [1, 1])
-        got = self.f.read_many([f"/{i}" for i in range(250)] + ["/none"])
+        got = self.f.read_files([f"/{i}" for i in range(250)] + ["/none"])
         self.assertEqual([x.data for x in got[:250]], [bytes([i]) for i in range(250)])
         self.assertEqual((got[250].ok, got[250].code, got[250].data), (False, "file_not_found", None))
         # Files that only lacked room are asked for again; one that never fits is reported.
@@ -337,12 +350,12 @@ class FilesTest(unittest.TestCase):
         for i in range(4):
             ST.files[f"/r{i}"] = bytes([i]) * 6
         ST.files["/huge"] = b"h" * 11
-        got = self.f.read_many(["/r0", "/r1", "/huge", "/r2", "/r3"])
+        got = self.f.read_files(["/r0", "/r1", "/huge", "/r2", "/r3"])
         self.assertEqual([x.ok for x in got], [True, True, False, True, True])
         self.assertEqual(got[2].code, "file_too_large")
-        self.assertEqual((self.f.write_many([]), self.f.read_many([])), ([], []))
+        self.assertEqual((self.f.write_files([]), self.f.read_files([])), ([], []))
         with self.assertRaises(sistemo.InvalidArgumentError):
-            self.f.write_many([("/x", b"a" * ((4 << 20) + 1))])
+            self.f.write_files([{"path": "/x", "data": b"a" * ((4 << 20) + 1)}])
 
     def fake_run(self, root):
         """Run the sandbox's tar here, on the mock's files, under root."""
@@ -433,17 +446,47 @@ class FilesTest(unittest.TestCase):
                 self.f.download_dir("/d", os.path.join(base, "out"))
         self.assertEqual(os.listdir(base), [])
 
+    def test_missing_parents_are_created(self):
+        ST.missing_dir = "/new/"
+        self.f.write("/new/deep/a", b"1")
+        self.assertEqual((ST.files["/new/deep/a"], ST.dirs), (b"1", {"/new/deep"}))
+        ST.missing_dir, src = "/up/", os.path.join(self.tmp(), "s")
+        with open(src, "w") as f:
+            f.write("x")
+        self.f.upload(src, "/up/s")
+        ST.missing_dir = "/many/"
+        r = self.f.write_files([{"path": "/ok", "data": "é"}, {"path": "/many/a", "data": b"a"}, {"path": "/many/b", "data": b"b"}])
+        self.assertEqual(([x.path for x in r], all(x.ok for x in r)), (["/ok", "/many/a", "/many/b"], True))
+        self.assertEqual((ST.files["/ok"], ST.files["/many/b"]), ("é".encode(), b"b"))
+        with self.assertRaises(builtins.FileNotFoundError):  # nothing to create: the error stands
+            ST.missing_dir = "r"
+            self.f.write("relative", b"")
+
+    def test_make_dir(self):
+        self.assertTrue(self.f.make_dir("/x/y"))
+        self.assertFalse(self.f.make_dir("/x/y"))
+        ST.files["/file"] = b""
+        with self.assertRaises(builtins.FileExistsError):
+            self.f.make_dir("/file")
+
+    def test_text_is_never_repaired(self):
+        self.f.write("/bin", b"\xff\x00")
+        with self.assertRaises(UnicodeDecodeError):
+            self.f.read("/bin")
+        with self.assertRaises(sistemo.InvalidArgumentError):
+            self.f.read("/bin", format="stream")
+
     def test_signed_urls(self):
         self.assertEqual(self.f.download_url("/a"), "http://x/download/a")
         self.assertEqual(self.f.upload_url("/a", expires_in=5), "http://x/upload/a")
 
     def test_bad_arguments_send_nothing(self):
         with self.assertRaises(sistemo.InvalidArgumentError):
-            self.f.write_bytes("/a", "text")
+            self.f.write("/a", 5)
         with self.assertRaises(sistemo.InvalidArgumentError):
-            self.f.write_bytes("/a", b"x", if_sha256="")
+            self.f.write("/a", b"x", if_sha256="")
         with self.assertRaises(sistemo.InvalidArgumentError):
-            self.f.write_bytes("/\udcff", b"x")
+            self.f.write("/\udcff", b"x")
         self.assertEqual(ST.puts, [])
 
 

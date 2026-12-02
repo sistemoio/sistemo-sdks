@@ -453,7 +453,7 @@ class Client:
         """Send one request and read the whole response: (status, headers, body).
 
         Uses this thread's kept-alive connection. Falls back to urllib (a new
-        connection, as before 0.2.9) when a proxy applies to the URL — urllib
+        connection, as before 0.3.0) when a proxy applies to the URL — urllib
         honours HTTP(S)_PROXY / NO_PROXY and a raw connection would not — and
         when the server answers with a redirect, which urllib follows.
 
@@ -542,7 +542,7 @@ class Client:
     def _exchange_urllib(
         self, method: str, url: str, data: bytes | None, headers: dict[str, str], deadline: float
     ) -> tuple[int, Any, bytes]:
-        """The pre-0.2.9 transport: one new connection per request via urllib."""
+        """The pre-0.3.0 transport: one new connection per request via urllib."""
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         remaining = max(0.001, deadline - time.monotonic())
         try:
