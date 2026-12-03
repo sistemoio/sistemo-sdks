@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -148,12 +149,12 @@ _KEEPALIVE_IDLE = 30.0
 _KEEPALIVE_IDLE_UNSAFE = 5.0
 
 
-def _proxied(parts: urllib.parse.SplitResult) -> bool:
-    """Whether the environment routes this URL through an HTTP proxy."""
-    proxies = urllib.request.getproxies()
-    if parts.scheme not in proxies:
-        return False
-    return not urllib.request.proxy_bypass(parts.hostname or "")
+def _proxy_for(parts: urllib.parse.SplitResult) -> str | None:
+    """The proxy the environment routes this URL through, or None."""
+    proxy = urllib.request.getproxies().get(parts.scheme)
+    if not proxy or urllib.request.proxy_bypass(parts.hostname or ""):
+        return None
+    return proxy if "://" in proxy else "http://" + proxy
 
 
 def _read_by(resp: Any, deadline: float) -> bytes:
@@ -338,7 +339,7 @@ class Client:
             try:
                 return self._once(
                     method_u, path, body, headers=hdrs, idempotency_key=idempotency_key,
-                    raw_body=_raw, want_raw=_want_raw,
+                    raw_body=_raw, want_raw=_want_raw, resend=max_retries != 0,
                 )
             except APIError as e:
                 if retries == 0 or not self._should_retry_http(
@@ -381,6 +382,7 @@ class Client:
         idempotency_key: str | None,
         raw_body: bytes | None = None,
         want_raw: bool = False,
+        resend: bool = True,
     ) -> Any:
         data = json.dumps(body).encode("utf-8") if body is not None else raw_body
         hdrs: dict[str, str] = {
@@ -402,7 +404,9 @@ class Client:
         try:
             status, resp_headers, raw = self._exchange(
                 method, self.base_url + path, data, hdrs, deadline,
-                replay_safe=self._retry_safe(method, idempotency_key),
+                # ⚠ resend is False for a call made with max_retries=0: a dropped
+                # kept-alive connection is no reason to send that one twice either.
+                replay_safe=resend and self._retry_safe(method, idempotency_key),
             )
         except (socket.timeout, TimeoutError) as e:
             # ⚠ socket.timeout is only an alias of TimeoutError from Python 3.10;
@@ -466,7 +470,10 @@ class Client:
         into an APIError. An error body that cannot be read becomes b"".
         """
         parts = urllib.parse.urlsplit(url)
-        if _proxied(parts):
+        proxy = _proxy_for(parts)
+        # A tunnel can be kept; anything else (an http:// API, another kind of
+        # proxy) goes the old way, one connection per request.
+        if proxy and not (parts.scheme == "https" and proxy.lower().startswith(("http://", "https://"))):
             return self._exchange_urllib(method, url, data, headers, deadline)
         target = parts.path or "/"
         if parts.query:
@@ -476,7 +483,7 @@ class Client:
             # in the last few seconds, so "the server had closed it" — which
             # would leave it unsent and unretryable — practically cannot happen.
             conn, reused = self._connection(
-                parts, deadline, _KEEPALIVE_IDLE if replay_safe else _KEEPALIVE_IDLE_UNSAFE
+                parts, deadline, _KEEPALIVE_IDLE if replay_safe else _KEEPALIVE_IDLE_UNSAFE, proxy
             )
             try:
                 conn.request(method, target, body=data, headers=headers)
@@ -512,7 +519,7 @@ class Client:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _connection(
-        self, parts: urllib.parse.SplitResult, deadline: float, max_idle: float
+        self, parts: urllib.parse.SplitResult, deadline: float, max_idle: float, proxy: str | None
     ) -> tuple[Any, bool]:
         """This thread's connection to the API host, opened if needed.
 
@@ -520,7 +527,7 @@ class Client:
         ``max_idle`` is replaced rather than risked: the edge closes idle
         connections, and a request written onto one it just closed fails.
         """
-        key = (parts.scheme, parts.hostname, parts.port)
+        key = (parts.scheme, parts.hostname, parts.port, proxy)
         conn = getattr(self._local, "conn", None)
         idle = time.monotonic() - getattr(self._local, "last_used", 0.0)
         if conn is not None and (getattr(self._local, "key", None) != key or idle > max_idle
@@ -534,9 +541,19 @@ class Client:
         if parts.scheme == "https":
             if self._ssl_context is None:
                 self._ssl_context = ssl.create_default_context()
+            via = urllib.parse.urlsplit(proxy) if proxy else parts
             conn = http.client.HTTPSConnection(
-                parts.hostname, parts.port, timeout=remaining, context=self._ssl_context
+                via.hostname, via.port or (80 if proxy else None), timeout=remaining, context=self._ssl_context
             )
+            if proxy:
+                # CONNECT, then TLS with the API itself: the proxy sees neither
+                # the key nor the request. As urllib does, the proxy is spoken to
+                # in plain HTTP whatever its URL says.
+                auth = {}
+                if via.username is not None:
+                    cred = f"{urllib.parse.unquote(via.username)}:{urllib.parse.unquote(via.password or '')}"
+                    auth["Proxy-Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
+                conn.set_tunnel(parts.hostname, parts.port or 443, headers=auth)
         elif parts.scheme == "http":
             conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=remaining)
         else:

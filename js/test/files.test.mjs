@@ -65,7 +65,7 @@ const server = createServer(async (req, res) => {
       return d.length ? { ...r, data: d.toString("base64") } : r;
     }) });
   }
-  if (route === "/url") { const b = JSON.parse(body); return send(200, { url: `http://x/${b.op}${b.path}` }); }
+  if (route === "/url") { const b = JSON.parse(body); st.expiresIn = b.expires_in; return send(200, { url: `http://x/${b.op}${b.path}` }); }
   const dir = (p) => ({ path: p, name: p, type: "dir", size: 0, mode: "0755", owner: "root", group: "root", mtime: "x" });
   if (route === "/mkdir") {
     const p = JSON.parse(body).path;
@@ -336,7 +336,13 @@ describe("files", () => {
 
   it("makes signed URLs", async () => {
     assert.equal(await f.downloadUrl("/a"), "http://x/download/a");
+    assert.equal(st.expiresIn, 900);
     assert.equal(await f.uploadUrl("/a", 5), "http://x/upload/a");
+    assert.equal(st.expiresIn, 5);
+    await f.downloadUrl("/a", { expiresIn: 7 });
+    assert.equal(st.expiresIn, 7);
+    await f.uploadUrl("/a", {});
+    assert.equal(st.expiresIn, 900);
   });
 
   it("refuses bad arguments before sending anything", async () => {

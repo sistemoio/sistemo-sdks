@@ -17,7 +17,10 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the production WAF (Cloudflare) blocks generic
 // library UAs with a 403. Browsers ignore attempts to set User-Agent and send
 // their own (which the WAF allows), so this is a no-op there.
-const USER_AGENT = "@sistemo/sdk/0.3.0";
+const USER_AGENT = "@sistemo/sdk/0.3.1";
+
+/** One page of command output: the most the API gives in one answer. */
+const OUTPUT_PAGE = 1 << 20;
 
 /**
  * After a POST /execs whose ACK was lost, GET of the minted id retries 404
@@ -1568,23 +1571,24 @@ export class SandboxFiles {
 
   // --- signed URLs ---
 
-  private async signed(path: string, op: string, expiresIn: number): Promise<string> {
-    const { url } = await this.client.request<{ url?: string }>("POST", this.url("/url"), { path, op, expires_in: expiresIn });
+  private async signed(path: string, op: string, expiresIn: number | { expiresIn?: number }): Promise<string> {
+    const seconds = typeof expiresIn === "object" ? (expiresIn.expiresIn ?? 900) : expiresIn;
+    const { url } = await this.client.request<{ url?: string }>("POST", this.url("/url"), { path, op, expires_in: seconds });
     if (!url) throw new SistemoError("invalid response: no url");
     return url;
   }
 
   /**
    * A URL that downloads this one file with a plain GET and no API key. It works
-   * once, for `expiresIn` seconds (at most 3600), while the sandbox keeps running.
+   * once, for `expiresIn` seconds (at most 3600; also as `{ expiresIn }`), while the sandbox keeps running.
    * Whoever has it can use it, and a program that previews links may spend it.
    */
-  downloadUrl(path: string, expiresIn = 900): Promise<string> {
+  downloadUrl(path: string, expiresIn: number | { expiresIn?: number } = 900): Promise<string> {
     return this.signed(path, "download", expiresIn);
   }
 
   /** Like {@link downloadUrl}, for one PUT of up to 32 MiB to `path`. */
-  uploadUrl(path: string, expiresIn = 900): Promise<string> {
+  uploadUrl(path: string, expiresIn: number | { expiresIn?: number } = 900): Promise<string> {
     return this.signed(path, "upload", expiresIn);
   }
 }
@@ -2395,7 +2399,7 @@ export class Job {
   ): AsyncGenerator<Uint8Array> {
     const which = opts.stream ?? "stdout";
     const poll = opts.pollIntervalMs ?? 500;
-    const limit = opts.limit ?? 65536;
+    const limit = opts.limit ?? OUTPUT_PAGE;
     const deadline = opts.timeoutMs === undefined ? undefined : monotonicMs() + opts.timeoutMs;
     let offset = 0;
     for (;;) {
@@ -2442,8 +2446,8 @@ export class Job {
    *
    * ⚠ Decoding is INCREMENTAL (`TextDecoder` with `stream: true`). A page can
    * end in the middle of a multi-byte character, and decoding each page on its
-   * own would corrupt every character that straddles a boundary — which, at a
-   * 64 KiB page size, is rare enough to survive testing and common enough to
+   * own would corrupt every character that straddles a boundary — which, with
+   * large pages, is rare enough to survive testing and common enough to
    * corrupt real logs.
    */
   async *stream(
@@ -2470,7 +2474,7 @@ export class Job {
         page = await this.client.request<{ next_offset?: number; data?: string }>(
           "GET",
           `/v1/machines/${seg(this.sandboxId)}/execs/${seg(this.id)}/output` +
-            `?stream=${which}&offset=${offset}&limit=65536`,
+            `?stream=${which}&offset=${offset}&limit=${OUTPUT_PAGE}`,
         );
       } catch (e) {
         if (jobUnaccountable(e)) {

@@ -83,6 +83,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path.endswith("/output"):
             q = parse_qs(u.query)
             offset = int(q.get("offset", ["0"])[0])
+            SCENE.setdefault("limits", []).append(q.get("limit", [""])[0])
             return self._send(200, next_page(offset))
         if "/execs/" in u.path:
             SCENE.setdefault("gets", []).append(u.path)
@@ -242,6 +243,18 @@ class AsyncExecTest(unittest.TestCase):
         SCENE["job"] = job_rec("succeeded", 0)
         j = Job(self.sandbox(), SCENE["job"])
         self.assertEqual(b"".join(j.stream_bytes(poll_interval=0)), raw)
+
+    def test_output_is_read_in_the_largest_pages(self):
+        """At 64 KiB a page, 32 MiB of output took 512 requests and over a minute."""
+        SCENE["pages"] = [page(0, b"x", eof=True)]
+        SCENE["job"] = job_rec("succeeded", 0)
+        j = Job(self.sandbox(), SCENE["job"])
+        self.assertEqual(j.output(), b"x")
+        self.assertEqual(b"".join(j.stream_bytes(poll_interval=0)), b"x")
+        self.assertEqual(set(SCENE["limits"]), {"1048576"})
+        SCENE["limits"].clear()
+        list(j.stream_bytes(poll_interval=0, limit=10))
+        self.assertEqual(set(SCENE["limits"]), {"10"})
 
     # ── start semantics ─────────────────────────────────────────────
 

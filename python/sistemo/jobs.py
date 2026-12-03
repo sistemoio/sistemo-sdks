@@ -37,6 +37,10 @@ if TYPE_CHECKING:  # pragma: no cover
 TERMINAL = frozenset({"succeeded", "failed", "cancelled", "expired", "lost"})
 #: Terminal states where we already know what the command did. An output
 #: 404 after one of these is empty bytes, not a rewrite to ``lost``.
+# One page of output: the most the API gives in one answer. At 64 KiB, 32 MiB of
+# output took 512 requests one after another.
+_OUTPUT_PAGE = 1 << 20
+
 _KNOWN_OUTCOME = frozenset({"succeeded", "failed", "cancelled", "expired"})
 
 
@@ -194,7 +198,7 @@ class Job:
         stream: str = "stdout",
         poll_interval: float = 0.5,
         timeout: float | None = None,
-        limit: int = 65536,
+        limit: int = _OUTPUT_PAGE,
     ) -> Iterator[bytes]:
         """Yield raw output bytes as they are produced, until the job ends.
 
@@ -245,7 +249,7 @@ class Job:
 
         ⚠ Decoding is INCREMENTAL. A page can end in the middle of a multi-byte
         character, and decoding each page on its own would corrupt every
-        character that straddles a boundary — which, with a 64 KiB page size, is
+        character that straddles a boundary — which, with large pages, is
         rare enough to survive testing and common enough to corrupt real logs.
         """
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -268,7 +272,7 @@ class Job:
                 page = self._sb._client.request(
                     "GET",
                     f"/v1/machines/{_seg(self._sb.id)}/execs/{_seg(self.id)}/output"
-                    f"?stream={stream}&offset={offset}&limit=65536",
+                    f"?stream={stream}&offset={offset}&limit={_OUTPUT_PAGE}",
                 )
             except APIError as e:
                 if _unaccountable(e):
