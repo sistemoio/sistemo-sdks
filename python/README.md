@@ -352,6 +352,8 @@ retried. `read` of text that is not UTF-8 raises instead of replacing bytes.
 
 ### 0.3.1
 
+- Command output (`output()`, `logs()`, `stream()` and `run()`) is read 1 MiB per request instead of 64 KiB, so a large output takes far fewer requests.
+- Behind an `HTTPS_PROXY`, the connection is kept between requests, as it already was without a proxy.
 - Fix: `sb.files.remove` (and any call with `max_retries=0`) could be sent twice if the connection dropped before the answer. The second one reported `FileNotFoundError` for a file that had been removed. It is now sent once; a lost answer raises a connection error, so check with `exists`.
 
 ### 0.3.0

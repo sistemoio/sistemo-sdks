@@ -358,6 +358,7 @@ UTF-8 throws instead of replacing bytes.
 
 ### 0.3.1
 
+- Command output (`output()`, `logs()`, `stream()` and `run()`) is read 1 MiB per request instead of 64 KiB, so a large output takes far fewer requests.
 - `downloadUrl` and `uploadUrl` also take `{ expiresIn: seconds }`, like the other file options. A plain number still works.
 
 ### 0.3.0

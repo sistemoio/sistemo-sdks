@@ -6,8 +6,11 @@ tests run a real HTTP/1.1 server and count what actually reaches it.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
+import socket
+import ssl
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -162,6 +165,92 @@ class KeepAliveTest(unittest.TestCase):
             c = Client(api_key="k", base_url="http://api.example.invalid", max_retries=0)
             out = c.request("GET", "/v1/x")
         self.assertEqual(out["path"], "http://api.example.invalid/v1/x")
+
+    def _tunnel(self, proxy_auth: str = "") -> tuple[Client, list[bytes]]:
+        """A Client for an https API behind a CONNECT proxy that leads to the
+        test server. TLS itself is left out: the fake context passes the socket
+        through, so what is tested is the tunnel and its reuse."""
+        connects: list[bytes] = []
+        upstream = self.srv.server_port
+        lsock = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(lsock.close)
+
+        def pump(a: socket.socket, b: socket.socket) -> None:
+            try:
+                while True:
+                    d = a.recv(65536)
+                    if not d:
+                        break
+                    b.sendall(d)
+            except OSError:
+                pass
+            finally:
+                for s in (a, b):
+                    try:
+                        s.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+        def accept() -> None:
+            while True:
+                try:
+                    c, _ = lsock.accept()
+                except OSError:
+                    return
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    head += c.recv(4096)
+                connects.append(head)
+                u = socket.create_connection(("127.0.0.1", upstream))
+                c.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                threading.Thread(target=pump, args=(c, u), daemon=True).start()
+                threading.Thread(target=pump, args=(u, c), daemon=True).start()
+
+        threading.Thread(target=accept, daemon=True).start()
+        url = f"http://{proxy_auth}127.0.0.1:{lsock.getsockname()[1]}"
+        p = mock.patch.dict(os.environ, {"https_proxy": url, "HTTPS_PROXY": url, "no_proxy": "", "NO_PROXY": ""})
+        p.start()
+        self.addCleanup(p.stop)
+        c = Client(api_key="k", base_url="https://api.example.invalid", max_retries=0)
+        c._ssl_context = _NoTLS()
+        self.addCleanup(c.close)
+        return c, connects
+
+    def test_requests_share_one_tunnel_through_a_proxy(self) -> None:
+        """0.3.0 opened a CONNECT tunnel and a TLS session for every request."""
+        c, connects = self._tunnel()
+        for _ in range(5):
+            self.assertEqual(c.request("GET", "/v1/x")["path"], "/v1/x")
+        self.assertEqual(len(connects), 1)
+        self.assertTrue(connects[0].startswith(b"CONNECT api.example.invalid:443 "), connects[0])
+        self.assertNotIn(b"Bearer", connects[0], "the API key must not reach the proxy")
+        self.assertNotIn(b"Proxy-Authorization", connects[0])
+
+    def test_proxy_credentials_go_to_the_proxy_only(self) -> None:
+        c, connects = self._tunnel("us%40er:p%3Aw@")
+        c.request("GET", "/v1/x")
+        want = base64.b64encode(b"us@er:p:w")
+        self.assertIn(b"Proxy-Authorization: Basic " + want, connects[0])
+
+    def test_a_changed_proxy_setting_is_followed(self) -> None:
+        c, connects = self._tunnel()
+        c.request("GET", "/v1/x")
+        with mock.patch.dict(os.environ, {"no_proxy": "*", "NO_PROXY": "*"}):
+            with self.assertRaises(SistemoError):  # the name does not resolve without the proxy
+                c.request("GET", "/v1/x")
+        self.assertEqual(len(connects), 1)
+
+
+class _NoTLS:
+    """Stands in for an SSLContext and leaves the socket as it is."""
+
+    verify_mode = ssl.CERT_REQUIRED
+    check_hostname = True
+    post_handshake_auth = None
+
+    def wrap_socket(self, sock, server_hostname=None):
+        assert server_hostname == "api.example.invalid", "TLS must name the API, not the proxy"
+        return sock
 
 
 if __name__ == "__main__":

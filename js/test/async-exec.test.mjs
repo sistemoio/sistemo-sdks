@@ -78,6 +78,7 @@ before(async () => {
       if (req.method === "DELETE") return send(200, scene.cancelled ?? scene.job);
       if (url.pathname.endsWith("/output")) {
         const offset = Number(url.searchParams.get("offset") ?? 0);
+        (scene.limits ??= []).push(url.searchParams.get("limit"));
         const found = (scene.pages ?? []).find((p) => p.offset === offset);
         return send(200, found ?? { stream: "stdout", offset, next_offset: offset, data: "", eof: true });
       }
@@ -214,6 +215,16 @@ describe("streaming", () => {
     const parts = [];
     for await (const c of j.streamBytes({ pollIntervalMs: 0 })) parts.push(Buffer.from(c));
     assert.deepEqual(Buffer.concat(parts), raw);
+  });
+
+  it("is read in the largest pages the API gives", async () => {
+    scene.pages = [page(0, Buffer.from("x"), true)];
+    scene.job = jobRec("succeeded", 0);
+    const sb = await newSandbox();
+    const j = await sb.job("x");
+    assert.equal(Buffer.from(await j.output()).toString(), "x");
+    for await (const _ of j.streamBytes({ pollIntervalMs: 0 }));
+    assert.deepEqual([...new Set(scene.limits)], ["1048576"]);
   });
 });
 
