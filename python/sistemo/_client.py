@@ -41,11 +41,14 @@ def _seg(value: object) -> str:
 _RETRY_AFTER_CAP = 60.0
 
 
-def parse_retry_after(value: str | None) -> float | None:
-    """Seconds from a Retry-After header (delta-seconds or HTTP-date), capped at 60.
+def parse_retry_after(value: str | None, cap: float | None = _RETRY_AFTER_CAP) -> float | None:
+    """Seconds from a Retry-After header (delta-seconds or HTTP-date), capped at
+    ``cap`` (60; ``None`` for no cap).
 
     ``None`` when the header is missing or unparseable. A date in the past is 0.
     """
+    if cap is None:
+        cap = float("inf")
     if not value:
         return None
     text = value.strip()
@@ -56,7 +59,7 @@ def parse_retry_after(value: str | None) -> float | None:
     if secs is not None:
         if secs < 0:
             return None
-        return float(min(secs, int(_RETRY_AFTER_CAP)))
+        return float(min(secs, cap))
     try:
         dt = parsedate_to_datetime(text)
         if dt.tzinfo is None:
@@ -64,7 +67,7 @@ def parse_retry_after(value: str | None) -> float | None:
         delay = (dt - datetime.now(timezone.utc)).total_seconds()
         if delay < 0:
             return 0.0
-        return float(min(delay, _RETRY_AFTER_CAP))
+        return float(min(delay, cap))
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -322,11 +325,13 @@ class Client:
         max_retries: int | None = None,
         _raw: bytes | None = None,
         _want_raw: bool = False,
+        _rate_limit_wait: float | None = None,
     ) -> Any:
         """HTTP JSON request with optional retries.
 
         Pass ``idempotency_key`` for create (and other POSTs you may safely
         retry). Pass ``max_retries=0`` to disable retries for one call (e.g. exec).
+        A ``429`` is still waited out (``rate_limit_wait``): it means nothing was done.
         """
         retries = self.max_retries if max_retries is None else max(0, max_retries)
         method_u = method.upper()
@@ -345,9 +350,13 @@ class Client:
         # ⚠ A 429 does not spend max_retries. It means "nothing was done, come
         # back after Retry-After", and a burst (10 creates at once against the
         # 1/s machine bucket) needs more than two tries to drain: three
-        # attempts are not enough. While
-        # retries are on at all, 429s are waited out for up to rate_limit_wait
-        # seconds, as close() already does.
+        # attempts are not enough.
+        # ⚠ And it is waited out on EVERY call, whatever the method, key or
+        # max_retries: the API refused before doing anything, so sending the
+        # same request again cannot do anything twice. Raising it from exec
+        # starts, snapshots and secret binds made every caller write the same
+        # retry loop, and under load most did not. A Retry-After beyond what is
+        # left of rate_limit_wait (a daily transfer limit) raises at once.
         attempt = 0
         limited = 0
         limit_deadline: float | None = None
@@ -358,22 +367,25 @@ class Client:
                     raw_body=_raw, want_raw=_want_raw, resend=max_retries != 0,
                 )
             except APIError as e:
-                if retries == 0 or not self._should_retry_http(
-                    method_u, e.status, idempotency_key
-                ):
-                    raise
                 if e.status == 429:
                     now = time.monotonic()
                     if limit_deadline is None:
-                        limit_deadline = now + self.rate_limit_wait
+                        # A caller with its own deadline (close()) passes 0 and waits itself.
+                        wait = self.rate_limit_wait if _rate_limit_wait is None else _rate_limit_wait
+                        limit_deadline = now + wait
                     delay = retry_delay(
                         min(limited, 4), self.retry_backoff, self.retry_max_backoff, e
                     )
-                    if now + delay > limit_deadline:
+                    asked = getattr(e, "_retry_after_full", None)
+                    if now + max(delay, asked or 0.0) > limit_deadline:
                         raise
                     limited += 1
                     time.sleep(delay)
                     continue
+                if retries == 0 or not self._should_retry_http(
+                    method_u, e.status, idempotency_key
+                ):
+                    raise
                 if attempt >= retries:
                     raise
                 self._sleep(attempt, e)
@@ -454,14 +466,19 @@ class Client:
             request_id = resp_headers.get("X-Request-Id")
         if not request_id:
             request_id = self.last_request_id
-        raise api_error(
+        err = api_error(
             status,
             detail,
             code,
             parsed if isinstance(parsed, dict) else None,
             retry_after=retry_after,
             request_id=str(request_id) if request_id else None,
-        ) from None
+        )
+        # Uncapped, so a 429 that asks for hours is not waited on for minutes.
+        err._retry_after_full = parse_retry_after(
+            resp_headers.get("Retry-After") if resp_headers else None, cap=None
+        )
+        raise err from None
 
     # --- transport -----------------------------------------------------------
 

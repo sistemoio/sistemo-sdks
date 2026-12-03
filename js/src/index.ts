@@ -17,7 +17,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the API refuses generic library UAs with a 403.
 // Browsers ignore attempts to set User-Agent and send their own, so this is a
 // no-op there.
-const USER_AGENT = "@sistemo/sdk/0.3.2";
+const USER_AGENT = "@sistemo/sdk/0.3.3";
 
 /** One page of command output: the most the API gives in one answer. */
 const OUTPUT_PAGE = 1 << 20;
@@ -248,6 +248,8 @@ export class FileTooLargeError extends APIError {}
 export class PreconditionFailedError extends APIError {}
 /** The bytes do not match their SHA-256. */
 export class FileIntegrityError extends SistemoError {}
+/** A text read of a file that is not UTF-8. Read it with `"bytes"` instead; `cause` is the decoder's error. */
+export class FileEncodingError extends SistemoError {}
 /**
  * An upload stopped part way. Nothing at the target path has changed. Pass this
  * error as `resume` to {@link SandboxFiles.upload} to go on from where it stopped,
@@ -362,21 +364,53 @@ function withQuery(path: string, opts?: { cursor?: string; limit?: number }): st
 
 const RETRY_AFTER_CAP_SEC = 60;
 
-/** Seconds from a Retry-After header (delta-seconds or HTTP-date), capped at 60. */
-export function parseRetryAfter(value: string | null | undefined): number | undefined {
+/** Options for {@link Sandbox.run} / {@link Sandbox.start} given as the second argument. */
+export interface RunOptions {
+  /** Seconds, a whole number from 1 to 86400 (default 120). */
+  timeout?: number;
+  env?: Record<string, string>;
+  cwd?: string;
+}
+
+/**
+ * A number of seconds, or `{ timeout, env, cwd }`.
+ * A timeout that is not a whole number of seconds is refused before sending.
+ */
+function runArgs<O extends object>(t: number | (RunOptions & O) | undefined, opts: O): [number, O] {
+  let timeout = t;
+  if (t !== null && typeof t === "object") {
+    const { timeout: sec, ...rest } = t as RunOptions & O;
+    timeout = sec ?? 120;
+    opts = { ...opts, ...rest } as O;
+  }
+  if (timeout === undefined) timeout = 120;
+  if (typeof timeout !== "number" || !Number.isInteger(timeout)) {
+    throw new InvalidArgumentError(`timeout must be a whole number of seconds, not ${JSON.stringify(timeout)}`);
+  }
+  return [timeout, opts];
+}
+
+/** Seconds from a Retry-After header (delta-seconds or HTTP-date), capped at `cap` (60). */
+export function parseRetryAfter(
+  value: string | null | undefined,
+  cap: number = RETRY_AFTER_CAP_SEC,
+): number | undefined {
   if (value == null || value === "") return undefined;
   const text = String(value).trim();
   if (/^-?\d+$/.test(text)) {
     const secs = Number(text);
     if (!Number.isFinite(secs) || secs < 0) return undefined;
-    return Math.min(secs, RETRY_AFTER_CAP_SEC);
+    return Math.min(secs, cap);
   }
   const ms = Date.parse(text);
   if (Number.isNaN(ms)) return undefined;
   const delay = (ms - Date.now()) / 1000;
   if (delay < 0) return 0;
-  return Math.min(delay, RETRY_AFTER_CAP_SEC);
+  return Math.min(delay, cap);
 }
+
+/** @internal The uncapped Retry-After of each API error, so a 429 that asks for hours is not waited on. */
+const retryAfterFull = new WeakMap<APIError, number>();
 
 /** Milliseconds to wait before the next attempt. Tests pass `rand` so they do not sleep. */
 export function retryDelayMs(
@@ -415,9 +449,10 @@ export interface ClientOptions {
   /** Cap on backoff in ms (default 8000). */
   retryMaxBackoffMs?: number;
   /**
-   * How long a retry-safe call keeps waiting out 429s (after Retry-After)
-   * before throwing RateLimitError, in ms (default 120000). 429s do not use up
-   * `maxRetries`; with `maxRetries: 0` nothing is retried.
+   * How long a call keeps waiting out 429s (after Retry-After) before throwing
+   * RateLimitError, in ms (default 120000). Every call waits, an exec start
+   * included: a 429 means nothing was done. 429s do not use up `maxRetries`.
+   * `0` throws on the first 429.
    */
   rateLimitWaitMs?: number;
 }
@@ -432,6 +467,8 @@ export interface RequestOptions {
   rawBody?: Uint8Array;
   /** @internal Resolve to a {@link RawResponse} instead of parsed JSON. */
   wantRaw?: boolean;
+  /** @internal Override rateLimitWaitMs for this call (close() waits itself). */
+  rateLimitWaitMs?: number;
 }
 
 /** @internal */
@@ -507,7 +544,13 @@ export class Client {
     // ⚠ A 429 does not spend maxRetries. It means "nothing was done, come back
     // after Retry-After", and a burst (10 creates at once against the 1/s
     // machine bucket) needs more than two tries to drain: three attempts are
-    // not enough. While retries are on at all, 429s are waited out for up to rateLimitWaitMs, as close() already does.
+    // not enough.
+    // ⚠ And it is waited out on EVERY call, whatever the method, key or
+    // maxRetries: the API refused before doing anything, so sending the same
+    // request again cannot do anything twice. Throwing it from exec starts,
+    // snapshots and secret binds made every caller write the same retry loop,
+    // and under load most did not. A Retry-After beyond what is left of the
+    // wait (a daily transfer limit) throws at once.
     let attempt = 0;
     let limited = 0;
     let limitDeadline: number | undefined;
@@ -515,21 +558,22 @@ export class Client {
       try {
         return await this.once<T>(methodU, path, body, next);
       } catch (e) {
+        if (e instanceof APIError && e.status === 429) {
+          const now = monotonicMs();
+          limitDeadline ??= now + Math.max(0, opts.rateLimitWaitMs ?? this.rateLimitWaitMs);
+          const delay = this.retryDelayFor(Math.min(limited, 4), e);
+          const asked = (retryAfterFull.get(e) ?? 0) * 1000;
+          if (now + Math.max(delay, asked) > limitDeadline) throw e;
+          limited++;
+          await sleep(delay);
+          continue;
+        }
         const safe =
           retries > 0 &&
           (e instanceof APIError
             ? this.shouldRetryHttp(methodU, e.status, opts.idempotencyKey)
             : e instanceof SistemoError && this.retrySafe(methodU, opts.idempotencyKey));
         if (!safe) throw e;
-        if (e instanceof APIError && e.status === 429) {
-          const now = monotonicMs();
-          limitDeadline ??= now + this.rateLimitWaitMs;
-          const delay = this.retryDelayFor(Math.min(limited, 4), e);
-          if (now + delay > limitDeadline) throw e;
-          limited++;
-          await sleep(delay);
-          continue;
-        }
         if (attempt >= retries) throw e;
         await this.backoff(attempt, e instanceof APIError ? e : undefined);
         attempt++;
@@ -595,7 +639,10 @@ export class Client {
       let requestId: string | undefined;
       if (body && typeof body.request_id === "string") requestId = body.request_id;
       if (!requestId) requestId = res.headers.get("X-Request-Id") ?? this.lastRequestId;
-      throw apiError(res.status, detail, code, body, { retryAfter, requestId: requestId ?? undefined });
+      const err = apiError(res.status, detail, code, body, { retryAfter, requestId: requestId ?? undefined });
+      const full = parseRetryAfter(res.headers.get("Retry-After"), Infinity);
+      if (full !== undefined) retryAfterFull.set(err, full);
+      throw err;
     }
     if (data) return { headers: res.headers, data } as T;
     // ⚠ JSON.parse after a 2xx used to sit outside the fetch try/catch, so a
@@ -891,6 +938,9 @@ export interface SandboxOptions extends ClientOptions {
   /** Boot from an existing (detached/preserved) root volume instead of a fresh
    * template clone. Size/stack come from the volume. */
   rootVolumeId?: string;
+  /** Create the machine from a snapshot's disk (a clone; the snapshot stays).
+   * Cannot be combined with {@link rootVolumeId}. */
+  snapshotId?: string;
   /** Optional fixed Idempotency-Key for create (default: random UUID). */
   idempotencyKey?: string;
   /**
@@ -1185,7 +1235,12 @@ export class SandboxFiles {
       if (opts.expectedSha256 !== undefined && (await sha256Hex(out)) !== opts.expectedSha256.toLowerCase()) {
         throw new FileIntegrityError(`${path} does not have the expected sha256`);
       }
-      return format === "bytes" ? out : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(out);
+      if (format === "bytes") return out;
+      try {
+        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(out);
+      } catch (e) {
+        throw new FileEncodingError(`${path} is not UTF-8 text; read it with "bytes"`, { cause: e });
+      }
     }
     throw new FileChangedError(`${path} kept changing while it was read`);
   }
@@ -1712,6 +1767,7 @@ export class Sandbox {
       metadata: opts.metadata ?? {},
     };
     if (opts.rootVolumeId) body.root_volume_id = opts.rootVolumeId;
+    if (opts.snapshotId) body.snapshot_id = opts.snapshotId;
     checkNetworkArgs(opts.network, opts.allow);
     // ⚠ Sent only when given: a create without them is exactly what 0.1.x
     // sent, so the open default stays the server's default.
@@ -1775,16 +1831,18 @@ export class Sandbox {
    *
    * This is start + wait on a guest job (`POST /execs`). Default timeout 120s,
    * ceiling 24 hours. A proxy never holds the connection for the whole command.
-   * HTTP 5xx/429 and dropped connections on start are not retried. A dropped
+   * HTTP 5xx and dropped connections on start are not retried; a 429 is waited
+   * out, since it was refused before anything ran. A dropped
    * start is recovered by GET of the minted id (404 is retried for a few
    * seconds — the API can 404 while still accepting the POST). If the machine
    * stops while waiting, this returns `lost: true` rather than throwing 409.
    */
   async run(
     script: string,
-    timeoutSec = 120,
+    timeoutSec: number | RunOptions = 120,
     opts: { env?: Record<string, string>; cwd?: string } = {},
   ): Promise<ExecResult> {
+    [timeoutSec, opts] = runArgs(timeoutSec, opts);
     const execId = newIdempotencyKey();
     let job: Job;
     try {
@@ -1842,9 +1900,10 @@ export class Sandbox {
    */
   async start(
     script: string,
-    timeoutSec = 120,
+    timeoutSec: number | (RunOptions & { execId?: string }) = 120,
     opts: { execId?: string; env?: Record<string, string>; cwd?: string } = {},
   ): Promise<Job> {
+    [timeoutSec, opts] = runArgs(timeoutSec, opts);
     if (opts.execId === "") {
       // "" used to be sent as-is here and to mean "mint one" in Python. Neither is a
       // choice anyone makes on purpose: refuse it, before anything is sent.
@@ -2015,7 +2074,9 @@ export class Sandbox {
     for (let attempt = 0; ; attempt++) {
       let apiErr: APIError | undefined;
       try {
-        await this.client.request("DELETE", path, undefined, { maxRetries: 0 });
+        // ⚠ rateLimitWaitMs 0: this loop waits out 429s itself, against close()'s
+        // own deadline. Waiting inside request() too would ignore it.
+        await this.client.request("DELETE", path, undefined, { maxRetries: 0, rateLimitWaitMs: 0 });
         return;
       } catch (e) {
         if (e instanceof NotFoundError) return; // already deleted
@@ -2241,7 +2302,7 @@ for (const [name, cls] of Object.entries({
   ProcessLimitError, DiskFullError, OutOfMemoryError, MachineNotRunningError,
   MachineTimeout, JobTimeout,
   FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, FileTooLargeError,
-  PreconditionFailedError, FileIntegrityError, FileChangedError, TransferError, TransferCancelled,
+  PreconditionFailedError, FileIntegrityError, FileEncodingError, FileChangedError, TransferError, TransferCancelled,
 })) {
   Object.defineProperty(cls.prototype, "name", { value: name, writable: true, configurable: true });
 }

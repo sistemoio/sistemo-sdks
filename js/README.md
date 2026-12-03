@@ -51,6 +51,7 @@ Or pass them explicitly: `Sandbox.create({ apiKey: "sk_live_…", baseUrl: "http
 const sb = await Sandbox.create({ vcpus: 1, memoryMb: 1024, stack: "base" });
 const res = await sb.run("echo hi && uname -a");     // -> { exitCode, stdout, stderr, truncated, requestId, lost, ok } (default 120s, max 24h)
 await sb.run("node app.js", 120, { env: { FOO: "bar" }, cwd: "/tmp" });
+await sb.run("node app.js", { timeout: 30, env: { FOO: "bar" }, cwd: "/tmp" });
 await sb.close();                                    // destroy
 ```
 
@@ -90,6 +91,10 @@ not a quota refusal and not an auth failure.
 
 Every request sends `X-Request-Id`. Quote `e.requestId` when you contact support.
 On `429`, the client honours `Retry-After` (capped at 60 s) from version 0.1.3.
+From 0.3.3 every call waits out a `429` for up to `rateLimitWaitMs` (default 120 s),
+exec starts and snapshots included, because a `429` means nothing was done. A
+`Retry-After` longer than the wait left (a daily file transfer limit) throws
+`RateLimitError` at once. Pass `rateLimitWaitMs: 0` to throw on the first `429`.
 `e.retryable` and `e.docUrl` come from the API body when it sent them.
 
 Apache-2.0.
@@ -241,8 +246,9 @@ with `job()`. If start throws
 `ExecStartUnconfirmed`, poll that id — do not start again.
 
 The 17th concurrent command is `TooManyExecsError` (`too_many_execs`): wait for
-one to finish; a new id does not help. `POST /execs` is never retried — not on
-HTTP 5xx/429, and not on a dropped connection. A dropped start is recovered by
+one to finish; a new id does not help. `POST /execs` is never retried on HTTP
+5xx or a dropped connection. A `429` is waited out: it was refused before
+anything ran. A dropped start is recovered by
 GET of the minted id (404 is retried for a few seconds — the API can 404 while
 still accepting the POST). If that GET also fails, `ExecStartUnconfirmed` carries it.
 
@@ -352,9 +358,18 @@ const link = await sb.files.downloadUrl("/work/out.parquet"); // one GET, 15 min
 
 A missing file throws `FileNotFoundError`. A write appears complete or not at
 all, and is retried safely; `remove` is never retried. `read` of text that is not
-UTF-8 throws instead of replacing bytes.
+UTF-8 throws `FileEncodingError` (the decoder error is `cause`) instead of
+replacing bytes. Read that file with `{ format: "bytes" }`.
 
 ## Changelog
+
+### 0.3.3
+
+- Every call waits out a `429` after `Retry-After` for up to `rateLimitWaitMs`, also an exec start, `createSnapshot`, a create from a snapshot, `stop`, `secrets.bind` and file calls. A `429` means the API did nothing, so sending it again is always safe. Before, only creates, GETs, DELETEs and calls with an idempotency key waited, and the others threw `RateLimitError` at once under load.
+- A `429` whose `Retry-After` is longer than the wait left throws at once instead of waiting for nothing.
+- `Sandbox.create({ snapshotId })` creates a machine from a snapshot.
+- `run` and `start` take `{ timeout, env, cwd }` as the second argument (`start` also takes `execId` there). A timeout that is not a whole number of seconds is refused before anything is sent.
+- A text `read` of bytes that are not UTF-8 throws `FileEncodingError`. Nothing is replaced.
 
 ### 0.3.2
 

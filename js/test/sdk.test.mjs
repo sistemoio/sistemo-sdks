@@ -19,6 +19,7 @@ import {
   QuotaExceededError,
   InsufficientBalanceError,
   DiskFullError,
+  InvalidArgumentError,
   MachineNotRunningError,
   OutOfMemoryError,
   ProcessLimitError,
@@ -483,7 +484,7 @@ describe("Client", () => {
   });
 
   it("maps 401/404/429", async () => {
-    const c = new Client({ apiKey: "k", baseUrl, maxRetries: 0 });
+    const c = new Client({ apiKey: "k", baseUrl, maxRetries: 0, rateLimitWaitMs: 0 });
     state.failNext = { status: 401, body: { detail: "nope" } };
     await assert.rejects(() => c.request("GET", "/x"), AuthError);
     state.failNext = { status: 404, body: { detail: "missing" } };
@@ -518,7 +519,7 @@ describe("Client", () => {
     assert.equal(new Client({ apiKey: "k", baseUrl }).rateLimitWaitMs, 120_000);
   });
 
-  it("the 429 wait is bounded, and off with maxRetries 0", async () => {
+  it("the 429 wait is bounded, and off with rateLimitWaitMs 0", async () => {
     const c = new Client({ apiKey: "k", baseUrl, maxRetries: 2, retryBackoffMs: 5, rateLimitWaitMs: 0 });
     state.failQueue = Array.from({ length: 6 }, () => ({ status: 429, body: { detail: "slow" } }));
     await assert.rejects(
@@ -527,7 +528,7 @@ describe("Client", () => {
     );
     state.failQueue = [];
     state.log = [];
-    const off = new Client({ apiKey: "k", baseUrl, maxRetries: 0 });
+    const off = new Client({ apiKey: "k", baseUrl, maxRetries: 0, rateLimitWaitMs: 0 });
     state.failQueue = [{ status: 429, body: { detail: "slow" } }];
     await assert.rejects(
       () => off.request("POST", "/v1/machines", { name: "x" }, { idempotencyKey: "k-off" }),
@@ -535,6 +536,98 @@ describe("Client", () => {
     );
     assert.equal(state.log.filter((l) => l.path === "/v1/machines").length, 1);
     state.failQueue = [];
+  });
+
+  // 0.3.3: a 429 is waited out on every call (run 25: snapshots, clones, exec
+  // starts, stop and secret binds threw RateLimitError under load).
+  const fast = () => new Client({ apiKey: "k", baseUrl, retryBackoffMs: 5, retryMaxBackoffMs: 10 });
+  const limited = (n, retryAfter = "0") =>
+    Array.from({ length: n }, () => ({
+      status: 429,
+      body: { detail: "slow", code: "rate_limited" },
+      headers: { "Retry-After": retryAfter },
+    }));
+  const sent = (method, suffix) => state.log.filter((l) => l.method === method && l.path.endsWith(suffix)).length;
+
+  it("createSnapshot waits out a 429", async () => {
+    const sb = await Sandbox.create({ client: fast() });
+    state.failQueue = limited(3);
+    const snap = await sb.createSnapshot("s");
+    assert.equal(snap.name, "s");
+    assert.equal(sent("POST", "/snapshots"), 4);
+  });
+
+  it("a create from a snapshot waits out a 429 and sends the snapshot", async () => {
+    state.failQueue = limited(3);
+    const sb = await Sandbox.create({ client: fast(), snapshotId: "snap-1" });
+    const creates = state.log.filter((l) => l.method === "POST" && l.path === "/v1/machines");
+    assert.equal(creates.length, 4);
+    assert.equal(creates.at(-1).body.snapshot_id, "snap-1");
+    assert.equal("root_volume_id" in creates.at(-1).body, false);
+    // One key for every attempt: the API replays it, so a retry never boots twice.
+    assert.equal(new Set(creates.map((c) => c.idem)).size, 1);
+    assert.equal(sb.id, "m-1");
+  });
+
+  it("snapshot_id is not sent when not given", async () => {
+    await Sandbox.create({ client: fast() });
+    const create = state.log.find((l) => l.path === "/v1/machines");
+    assert.equal("snapshot_id" in create.body, false);
+  });
+
+  it("an exec start waits out a 429 with the same id", async () => {
+    const sb = await Sandbox.create({ client: fast() });
+    state.failQueue = limited(3);
+    const r = await sb.run("echo hi");
+    const starts = state.log.filter((l) => l.method === "POST" && l.path.endsWith("/execs"));
+    assert.equal(starts.length, 4);
+    assert.equal(new Set(starts.map((x) => x.body.exec_id)).size, 1);
+    assert.equal(r.exitCode, 0);
+  });
+
+  it("an exec start is still not retried on a 5xx", async () => {
+    // Counter-guard: only a 429 is "nothing ran". A coded 503 may follow a start.
+    const sb = await Sandbox.create({ client: fast() });
+    state.failQueue = [
+      { status: 503, body: { detail: "busy", code: "no_host_available" }, headers: { "Retry-After": "0" } },
+    ];
+    await assert.rejects(() => sb.run("echo hi"), (e) => e.status === 503);
+    assert.equal(sent("POST", "/execs"), 1);
+  });
+
+  it("a POST without a key waits out a 429 even with retries off", async () => {
+    const c = new Client({ apiKey: "k", baseUrl, maxRetries: 0, retryBackoffMs: 5 });
+    const sb = await Sandbox.create({ client: fast() });
+    state.log = [];
+    state.failQueue = limited(2);
+    await c.request("POST", `/v1/machines/${sb.id}/stop`);
+    assert.equal(sent("POST", "/stop"), 3);
+  });
+
+  it("a POST without a key is still not retried on a 500", async () => {
+    // Counter-guard for the one above: the 429 rule must not widen 5xx retries.
+    state.failQueue = [{ status: 500, body: { detail: "boom" } }];
+    await assert.rejects(() => fast().request("POST", "/v1/machines/m-x/stop"), (e) => e.status === 500);
+    assert.equal(sent("POST", "/stop"), 1);
+  });
+
+  it("a 429 asking for longer than the wait throws at once", async () => {
+    // A daily file transfer limit answers 429 with Retry-After until midnight.
+    state.failQueue = limited(1, "3600");
+    const t0 = Date.now();
+    await assert.rejects(
+      () => fast().request("GET", "/v1/volumes"),
+      (e) => e instanceof RateLimitError && e.retryAfter === 60, // still capped where it is shown
+    );
+    assert.ok(Date.now() - t0 < 2000);
+    assert.equal(sent("GET", "/v1/volumes"), 1);
+  });
+
+  it("a 429 within the wait is still waited", async () => {
+    // Counter-guard: a short Retry-After is not mistaken for a long one.
+    state.failQueue = limited(1, "1");
+    await new Client({ apiKey: "k", baseUrl, rateLimitWaitMs: 5000 }).request("GET", "/v1/volumes");
+    assert.equal(sent("GET", "/v1/volumes"), 2);
   });
 
   it("retries POST only with Idempotency-Key", async () => {
@@ -769,6 +862,60 @@ describe("Sandbox", () => {
     const bare = state.log.find((l) => l.path.endsWith("/execs") && l.method === "POST");
     assert.equal(bare.body.env, undefined);
     assert.equal(bare.body.cwd, undefined);
+  });
+
+  it("run and start take timeout, env and cwd as one object", async () => {
+    const sb = await Sandbox.create({ apiKey: "k", baseUrl });
+    const post = () => state.log.find((l) => l.method === "POST" && l.path.endsWith("/execs")).body;
+
+    await sb.run("echo hi", { timeout: 30, env: { FOO: "bar" }, cwd: "/tmp" });
+    const asObject = post();
+    assert.equal(asObject.timeout_sec, 30);
+    assert.equal(asObject.timeout, undefined);
+    assert.deepEqual(asObject.env, { FOO: "bar" });
+    assert.equal(asObject.cwd, "/tmp");
+
+    state.log = [];
+    await sb.run("echo hi", { env: { A: "1" }, cwd: "" });
+    const omitted = post();
+    assert.equal(omitted.timeout_sec, 120);
+    assert.deepEqual(omitted.env, { A: "1" });
+    assert.equal(omitted.cwd, undefined);
+
+    state.log = [];
+    await sb.run("echo hi", { timeout: 30, env: { FROM: "object" } }, { env: { FROM: "third" }, cwd: "/keep" });
+    const merged = post();
+    assert.equal(merged.timeout_sec, 30);
+    assert.deepEqual(merged.env, { FROM: "object" });
+    assert.equal(merged.cwd, "/keep");
+
+    state.log = [];
+    await sb.run("echo hi", 45, { cwd: "/work" });
+    const positional = post();
+    assert.equal(positional.timeout_sec, 45);
+    assert.equal(positional.env, undefined);
+    assert.equal(positional.cwd, "/work");
+
+    state.log = [];
+    const job = await sb.start("echo hi", { timeout: 9, execId: "fixed-id", env: { Z: "1" }, cwd: "/opt" });
+    assert.equal(job.id, "fixed-id");
+    const started = post();
+    assert.equal(started.timeout_sec, 9);
+    assert.equal(started.exec_id, "fixed-id");
+    assert.deepEqual(started.env, { Z: "1" });
+    assert.equal(started.cwd, "/opt");
+    assert.equal(started.timeout, undefined);
+    assert.equal(started.execId, undefined);
+
+    state.log = [];
+    for (const bad of [1.5, "30", Number.NaN]) {
+      await assert.rejects(
+        () => sb.run("echo hi", { timeout: bad }),
+        (e) => e instanceof InvalidArgumentError && /whole number/.test(e.message),
+      );
+      await assert.rejects(() => sb.start("echo hi", { timeout: bad, execId: "never" }), InvalidArgumentError);
+    }
+    assert.equal(state.log.filter((l) => l.path.endsWith("/execs")).length, 0);
   });
 
   it("jobs page keeps nextCursor", async () => {

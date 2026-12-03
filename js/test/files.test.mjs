@@ -334,7 +334,17 @@ describe("files", () => {
 
   it("never repairs text", async () => {
     await f.write("/bin", Uint8Array.of(255, 0));
-    await assert.rejects(f.read("/bin"), TypeError);
+    await assert.rejects(f.read("/bin"), (e) => {
+      assert.ok(e instanceof sdk.FileEncodingError);
+      assert.ok(e instanceof sdk.SistemoError);
+      assert.equal(e.name, "FileEncodingError");
+      assert.match(String(e), /^FileEncodingError: \/bin is not UTF-8 text/);
+      assert.ok(e.cause instanceof TypeError);
+      return true;
+    });
+    assert.deepEqual(new Uint8Array(await f.read("/bin", { format: "bytes" })), Uint8Array.of(255, 0));
+    await f.write("/ok", "hé");
+    assert.equal(await f.read("/ok"), "hé");
     await assert.rejects(f.read("/bin", { format: "stream" }), sdk.InvalidArgumentError);
   });
 
