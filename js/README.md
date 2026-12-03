@@ -51,6 +51,7 @@ Or pass them explicitly: `Sandbox.create({ apiKey: "sk_live_…", baseUrl: "http
 const sb = await Sandbox.create({ vcpus: 1, memoryMb: 1024, stack: "base" });
 const res = await sb.run("echo hi && uname -a");     // -> { exitCode, stdout, stderr, truncated, requestId, lost, ok } (default 120s, max 24h)
 await sb.run("node app.js", 120, { env: { FOO: "bar" }, cwd: "/tmp" });
+await sb.run("node app.js", { timeout: 30, env: { FOO: "bar" }, cwd: "/tmp" });
 await sb.close();                                    // destroy
 ```
 
@@ -357,7 +358,8 @@ const link = await sb.files.downloadUrl("/work/out.parquet"); // one GET, 15 min
 
 A missing file throws `FileNotFoundError`. A write appears complete or not at
 all, and is retried safely; `remove` is never retried. `read` of text that is not
-UTF-8 throws instead of replacing bytes.
+UTF-8 throws `FileEncodingError` (the decoder error is `cause`) instead of
+replacing bytes. Read that file with `{ format: "bytes" }`.
 
 ## Changelog
 
@@ -366,6 +368,8 @@ UTF-8 throws instead of replacing bytes.
 - Every call waits out a `429` after `Retry-After` for up to `rateLimitWaitMs`, also an exec start, `createSnapshot`, a create from a snapshot, `stop`, `secrets.bind` and file calls. A `429` means the API did nothing, so sending it again is always safe. Before, only creates, GETs, DELETEs and calls with an idempotency key waited, and the others threw `RateLimitError` at once under load.
 - A `429` whose `Retry-After` is longer than the wait left throws at once instead of waiting for nothing.
 - `Sandbox.create({ snapshotId })` creates a machine from a snapshot.
+- `run` and `start` take `{ timeout, env, cwd }` as the second argument (`start` also takes `execId` there). A timeout that is not a whole number of seconds is refused before anything is sent.
+- A text `read` of bytes that are not UTF-8 throws `FileEncodingError`. Nothing is replaced.
 
 ### 0.3.2
 

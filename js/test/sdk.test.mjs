@@ -19,6 +19,7 @@ import {
   QuotaExceededError,
   InsufficientBalanceError,
   DiskFullError,
+  InvalidArgumentError,
   MachineNotRunningError,
   OutOfMemoryError,
   ProcessLimitError,
@@ -861,6 +862,60 @@ describe("Sandbox", () => {
     const bare = state.log.find((l) => l.path.endsWith("/execs") && l.method === "POST");
     assert.equal(bare.body.env, undefined);
     assert.equal(bare.body.cwd, undefined);
+  });
+
+  it("run and start take timeout, env and cwd as one object", async () => {
+    const sb = await Sandbox.create({ apiKey: "k", baseUrl });
+    const post = () => state.log.find((l) => l.method === "POST" && l.path.endsWith("/execs")).body;
+
+    await sb.run("echo hi", { timeout: 30, env: { FOO: "bar" }, cwd: "/tmp" });
+    const asObject = post();
+    assert.equal(asObject.timeout_sec, 30);
+    assert.equal(asObject.timeout, undefined);
+    assert.deepEqual(asObject.env, { FOO: "bar" });
+    assert.equal(asObject.cwd, "/tmp");
+
+    state.log = [];
+    await sb.run("echo hi", { env: { A: "1" }, cwd: "" });
+    const omitted = post();
+    assert.equal(omitted.timeout_sec, 120);
+    assert.deepEqual(omitted.env, { A: "1" });
+    assert.equal(omitted.cwd, undefined);
+
+    state.log = [];
+    await sb.run("echo hi", { timeout: 30, env: { FROM: "object" } }, { env: { FROM: "third" }, cwd: "/keep" });
+    const merged = post();
+    assert.equal(merged.timeout_sec, 30);
+    assert.deepEqual(merged.env, { FROM: "object" });
+    assert.equal(merged.cwd, "/keep");
+
+    state.log = [];
+    await sb.run("echo hi", 45, { cwd: "/work" });
+    const positional = post();
+    assert.equal(positional.timeout_sec, 45);
+    assert.equal(positional.env, undefined);
+    assert.equal(positional.cwd, "/work");
+
+    state.log = [];
+    const job = await sb.start("echo hi", { timeout: 9, execId: "fixed-id", env: { Z: "1" }, cwd: "/opt" });
+    assert.equal(job.id, "fixed-id");
+    const started = post();
+    assert.equal(started.timeout_sec, 9);
+    assert.equal(started.exec_id, "fixed-id");
+    assert.deepEqual(started.env, { Z: "1" });
+    assert.equal(started.cwd, "/opt");
+    assert.equal(started.timeout, undefined);
+    assert.equal(started.execId, undefined);
+
+    state.log = [];
+    for (const bad of [1.5, "30", Number.NaN]) {
+      await assert.rejects(
+        () => sb.run("echo hi", { timeout: bad }),
+        (e) => e instanceof InvalidArgumentError && /whole number/.test(e.message),
+      );
+      await assert.rejects(() => sb.start("echo hi", { timeout: bad, execId: "never" }), InvalidArgumentError);
+    }
+    assert.equal(state.log.filter((l) => l.path.endsWith("/execs")).length, 0);
   });
 
   it("jobs page keeps nextCursor", async () => {

@@ -373,11 +373,8 @@ export interface RunOptions {
 }
 
 /**
- * The run/start arguments, also when the second one is an options object.
- *
- * ⚠ `run(script, { timeout: 30 })` reads naturally, and it used to send the
- * object as `timeout_sec`: a 400 from the server about a JSON object. Both forms
- * work now, and a timeout that is not a whole number is refused before sending.
+ * A number of seconds, or `{ timeout, env, cwd }`.
+ * A timeout that is not a whole number of seconds is refused before sending.
  */
 function runArgs<O extends object>(t: number | (RunOptions & O) | undefined, opts: O): [number, O] {
   let timeout = t;
@@ -1242,8 +1239,6 @@ export class SandboxFiles {
       try {
         return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(out);
       } catch (e) {
-        // ⚠ The decoder throws a plain TypeError, which no `instanceof SistemoError`
-        // check catches. Nothing is replaced either way: the bytes are not text.
         throw new FileEncodingError(`${path} is not UTF-8 text; read it with "bytes"`, { cause: e });
       }
     }
@@ -2307,7 +2302,7 @@ for (const [name, cls] of Object.entries({
   ProcessLimitError, DiskFullError, OutOfMemoryError, MachineNotRunningError,
   MachineTimeout, JobTimeout,
   FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, FileTooLargeError,
-  PreconditionFailedError, FileIntegrityError, FileChangedError, TransferError, TransferCancelled,
+  PreconditionFailedError, FileIntegrityError, FileEncodingError, FileChangedError, TransferError, TransferCancelled,
 })) {
   Object.defineProperty(cls.prototype, "name", { value: name, writable: true, configurable: true });
 }
