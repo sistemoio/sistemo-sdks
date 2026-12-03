@@ -30,7 +30,9 @@ jobs:
         # matters rather than being box-ticking: `socket.timeout` only became an
         # alias of `TimeoutError` in 3.10, so a read timeout on 3.9 takes a
         # different except-branch than on 3.14.
-        python: ["3.9", "3.14"]
+        # 3.10 too: http.client changed in 3.11, so 3.9 and 3.10 share bugs that a
+        # newer interpreter hides.
+        python: ["3.9", "3.10", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
