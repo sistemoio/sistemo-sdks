@@ -456,6 +456,24 @@ describe("waiting", () => {
     assert.ok(Date.now() - t0 < 1000, "wait() slept before the first poll");
   });
 
+  it("rechecks fast, then backs off — a command finishing just after the first check costs ~0.1 s, not an interval", async () => {
+    scene.job = jobRec("running");
+    const sb = await newSandbox();
+    const j = await sb.job("x");
+    const states = ["running", "running", "succeeded"];
+    let calls = 0;
+    j.refresh = async () => {
+      j.state = states[Math.min(calls++, states.length - 1)];
+      return j;
+    };
+    const t0 = Date.now();
+    await j.wait({ pollIntervalMs: 3000 });
+    const took = Date.now() - t0;
+    assert.equal(j.state, "succeeded");
+    // 100 + 200 ms of backoff; the old fixed interval would have slept 6 s.
+    assert.ok(took >= 250 && took < 1000, `took ${took}ms`);
+  });
+
   it("returns immediately when already terminal", async () => {
     scene.job = jobRec("succeeded", 0);
     const sb = await newSandbox();

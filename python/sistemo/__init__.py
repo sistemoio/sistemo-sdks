@@ -19,12 +19,23 @@ For anything longer than a couple of minutes, start it and keep the handle::
 
 from ._client import Client, Page
 from ._version import __version__
+# ⚠ The four file errors named like Python's built-ins are importable but NOT in
+# __all__: `from sistemo import *` must not replace the built-in FileNotFoundError.
+from .errors import (  # noqa: A004
+    FileExistsError,
+    FileNotFoundError,
+    IsADirectoryError,
+    NotADirectoryError,
+)
 from .errors import (
     APIError,
     AsyncExecUnsupportedError,
     AuthError,
     DiskFullError,
     ExecStartUnconfirmed,
+    FileChangedError,
+    FileIntegrityError,
+    FileTooLargeError,
     GoneError,
     InsufficientBalanceError,
     MachineNotRunningError,
@@ -35,15 +46,32 @@ from .errors import (
     QuotaExceededError,
     RateLimitError,
     InvalidArgumentError,
+    MachineDiskFullError,
+    NotEnoughSpaceError,
+    PreconditionFailedError,
     SistemoError,
     TooManyExecsError,
+    TransferCancelled,
+    TransferError,
 )
+from .files import BatchResult, FileInfo, Files
 from .jobs import Job, JobTimeout
 from .sandbox import ExecResult, Sandbox
 
 __all__ = [
     "Sandbox",
     "ExecResult",
+    "Files",
+    "FileInfo",
+    "FileChangedError",
+    "FileIntegrityError",
+    "FileTooLargeError",
+    "MachineDiskFullError",
+    "NotEnoughSpaceError",
+    "PreconditionFailedError",
+    "BatchResult",
+    "TransferError",
+    "TransferCancelled",
     "Job",
     "JobTimeout",
     "Client",

@@ -18,6 +18,7 @@ from .errors import (
     SistemoError,
     _InvalidArgumentTypeError,
 )
+from .files import Files
 from .jobs import Job
 
 # After a POST /execs whose ACK was lost, GET of the minted id retries 404 for
@@ -175,6 +176,7 @@ class Sandbox:
         self.network: str = "open"
         self.allow: list[str] = []
         self.secrets = _Secrets(self)
+        self.files = Files(self)
         self._apply_machine(machine)
 
     @classmethod
@@ -213,6 +215,7 @@ class Sandbox:
         self.network = "open"
         self.allow = []
         self.secrets = _Secrets(self)
+        self.files = Files(self)
         self._apply_machine(rec)
         return self
 

@@ -512,6 +512,12 @@ describe("Client", () => {
     assert.equal(state.log.filter((l) => l.path === "/v1/machines").length, 7);
   });
 
+  it("the default 429 wait covers a full create queue (120 s)", () => {
+    // 100 creates against the 1/s machine bucket queue for about 80 s; at 60 s
+    // one create in each 10-way burst raised RateLimitError.
+    assert.equal(new Client({ apiKey: "k", baseUrl }).rateLimitWaitMs, 120_000);
+  });
+
   it("the 429 wait is bounded, and off with maxRetries 0", async () => {
     const c = new Client({ apiKey: "k", baseUrl, maxRetries: 2, retryBackoffMs: 5, rateLimitWaitMs: 0 });
     state.failQueue = Array.from({ length: 6 }, () => ({ status: 429, body: { detail: "slow" } }));

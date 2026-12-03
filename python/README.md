@@ -303,7 +303,61 @@ At most 16 per machine. Passing `env=` with the same name as a bound secret is
 a `400`, never a silent override. Every bind and unbind is in the Activity feed
 (names only).
 
+## Files
+
+`sb.files` reads and writes files in a **running** sandbox. A relative path
+starts at `/root`; every transfer is checked with SHA-256.
+
+```python
+sb.files.write("/work/in.csv", "a,b\n1,2\n")          # str or bytes; parents are created
+sb.run("python3 /work/job.py")
+text = sb.files.read("/work/report.txt")
+data = sb.files.read("/work/out.parquet", format="bytes")
+
+sb.files.write("/work/lock", "", if_absent=True)      # PreconditionFailedError if it exists
+for f in sb.files.iter("/work", depth=2):
+    print(f.path, f.size, f.mode)
+```
+
+| | |
+|---|---|
+| `read`, `write`, `read_files`, `write_files` | small and medium files, in memory |
+| `upload`, `download` | local files of any size, streamed, with progress, cancel and resume |
+| `upload_dir`, `download_dir` | whole directories |
+| `list`, `iter`, `get_info`, `exists` | look around |
+| `make_dir`, `rename`, `remove`, `chmod` | change things |
+| `download_url`, `upload_url` | one file, once, without an API key |
+
+```python
+try:
+    sb.files.upload("big.tar", "/work/big.tar", on_progress=lambda sent, total: print(sent, total))
+except sistemo.TransferError as stopped:              # network, or a cancel event
+    sb.files.upload("big.tar", "/work/big.tar", resume=stopped)
+
+sb.files.upload_dir("./src", "/work/src")
+sb.files.download_dir("/work/out", "./out")           # unpacked safely
+
+for r in sb.files.write_files([{"path": "/work/a", "data": "1"}, {"path": "/work/b", "data": b"2"}]):
+    if not r.ok:
+        print(r.path, r.code)                         # one result per file
+
+link = sb.files.download_url("/work/out.parquet")     # one GET, 15 minutes
+```
+
+A missing file raises an error that is also Python's own `FileNotFoundError`. A
+write appears complete or not at all, and is retried safely; `remove` is never
+retried. `read` of text that is not UTF-8 raises instead of replacing bytes.
+
 ## Changelog
+
+### 0.3.0
+
+- New: `sb.files` — `read`, `write`, `list`, `get_info`, `exists`, `make_dir`, `rename`, `remove` and `chmod` for files in a running sandbox, with SHA-256 checks and `if_absent` / `if_sha256` conditions. Needs file access to be enabled for your account.
+- New: `upload` / `download` (streamed, with progress, cancel and resume), `upload_dir` / `download_dir`, `write_files` / `read_files`, and single-use `download_url` / `upload_url`.
+- `machine_disk_full` is also exported as `MachineDiskFullError` and `NotEnoughSpaceError`.
+- Requests reuse one kept-alive connection per thread instead of opening a new one each time, which saved about 0.25 s on every call after the first (measured: 0.34 s → 0.09 s per request). `sb.run()` makes three or more calls, so commands return noticeably sooner. A configured HTTP(S) proxy is still honoured. A command start is never sent twice: after a dropped connection it is not retried. `Client` can be closed with `close()` or used as `with Client() as c:`.
+- `run()` and `wait()` on a command recheck after 0.1 s, then 0.2, 0.4 and so on up to `poll_interval` (1 s). A command that finishes in milliseconds no longer waits up to a second for its result; long-running commands are still checked once per `poll_interval`.
+- Rate-limit waits default to 120 seconds (`rate_limit_wait=`, seconds, default 120; was 60). A burst of 100 creates against the 1/s machine limit queues for about 80 seconds, so with the old default one create in a 10-way burst could still raise `RateLimitError`. Pass a smaller value to fail faster.
 
 ### 0.2.8
 

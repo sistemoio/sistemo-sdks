@@ -311,7 +311,58 @@ At most 16 per machine. Passing `env` with the same name as a bound secret is
 a `400`, never a silent override. Every bind and unbind is in the Activity feed
 (names only).
 
+## Files
+
+`sb.files` reads and writes files in a **running** sandbox. A relative path
+starts at `/root`; every transfer is checked with SHA-256.
+
+```ts
+await sb.files.write("/work/in.csv", "a,b\n1,2\n");    // string or Uint8Array; parents are created
+await sb.run("python3 /work/job.py");
+const text = await sb.files.read("/work/report.txt");
+const data = await sb.files.read("/work/out.parquet", { format: "bytes" });
+
+await sb.files.write("/work/lock", "", { ifAbsent: true }); // PreconditionFailedError if it exists
+for await (const f of sb.files.iter("/work", { depth: 2 })) console.log(f.path, f.size, f.mode);
+```
+
+| | |
+|---|---|
+| `read`, `write`, `readFiles`, `writeFiles` | small and medium files, in memory |
+| `upload`, `download` | local files of any size, streamed, with progress, cancel and resume (Node, Bun, Deno) |
+| `uploadDir`, `downloadDir` | whole directories (needs `tar` locally) |
+| `list`, `iter`, `getInfo`, `exists` | look around |
+| `makeDir`, `rename`, `remove`, `chmod` | change things |
+| `downloadUrl`, `uploadUrl` | one file, once, without an API key |
+
+```ts
+const opts = { onProgress: (sent: number, total: number) => console.log(sent, total) };
+await sb.files.upload("big.tar", "/work/big.tar", opts).catch((e) => {
+  if (!(e instanceof TransferError)) throw e;         // network, or an aborted signal
+  return sb.files.upload("big.tar", "/work/big.tar", { ...opts, resume: e });
+});
+
+await sb.files.uploadDir("./src", "/work/src");
+await sb.files.downloadDir("/work/out", "./out");     // ./out must not exist; links are refused
+
+for (const r of await sb.files.writeFiles([{ path: "/work/a", data: "1" }])) if (!r.ok) console.log(r.path, r.code);
+
+const link = await sb.files.downloadUrl("/work/out.parquet"); // one GET, 15 minutes
+```
+
+A missing file throws `FileNotFoundError`. A write appears complete or not at
+all, and is retried safely; `remove` is never retried. `read` of text that is not
+UTF-8 throws instead of replacing bytes.
+
 ## Changelog
+
+### 0.3.0
+
+- New: `sb.files` — `read`, `write`, `list`, `getInfo`, `exists`, `makeDir`, `rename`, `remove` and `chmod` for files in a running sandbox, with SHA-256 checks and `ifAbsent` / `ifSha256` conditions. Needs file access to be enabled for your account.
+- New: `upload` / `download` (streamed, with progress, cancel and resume), `uploadDir` / `downloadDir`, `writeFiles` / `readFiles`, and single-use `downloadUrl` / `uploadUrl`.
+- `run()` and `wait()` on a command recheck after 0.1 s, then 0.2, 0.4 and so on up to `pollIntervalMs` (1 s). A command that finishes in milliseconds no longer waits up to a second for its result; long-running commands are still checked once per `pollIntervalMs`.
+- Rate-limit waits default to 120 seconds (`rateLimitWaitMs`, default 120000; was 60). A burst of 100 creates against the 1/s machine limit queues for about 80 seconds, so with the old default one create in a 10-way burst could still raise `RateLimitError`. Pass a smaller value to fail faster.
+- Every error reports its own class in `e.name`: a rate-limit error is `RateLimitError`, not `APIError`, in logs and stack traces. `instanceof` checks are unchanged.
 
 ### 0.2.8
 

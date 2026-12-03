@@ -2,7 +2,7 @@
 
 Both SDKs are deliberately small: a thin, **zero-dependency** wrapper over
 `POST /v1/machines`, the job API at `/v1/machines/{id}/execs` (start, poll,
-output, cancel), and `DELETE /v1/machines/{id}`, plus a few volume helpers.
+output, cancel), the file routes at `/v1/machines/{id}/files`, and `DELETE /v1/machines/{id}`, plus a few volume helpers.
 `sb.run()` is start + wait on that job. Nothing here should need a dependency,
 and adding one is the change most likely to be turned down — the value of an
 SDK you can read in one sitting is that you can also audit it.
@@ -10,7 +10,7 @@ SDK you can read in one sitting is that you can also audit it.
 ## Layout
 
 ```
-python/   sistemo/{_client,sandbox,jobs,errors,_version}.py
+python/   sistemo/{_client,sandbox,jobs,files,errors,_version}.py
           tests/{test_sdk,test_async_exec}.py
 js/       src/index.ts
           test/{sdk,async-exec}.test.mjs

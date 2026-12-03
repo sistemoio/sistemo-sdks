@@ -12,6 +12,13 @@ import time
 from typing import TYPE_CHECKING, Iterator
 
 from ._client import _seg
+
+#: The first recheck of a running job, in seconds. Each later wait doubles, up
+#: to ``poll_interval``. A command that finishes in 20 ms used to cost a full
+#: second (the fixed 1 s interval); most commands end inside the first few
+#: rechecks now. The doubling keeps a long job at one request per
+#: ``poll_interval`` within ~1.5 s, so the steady polling rate is unchanged.
+_FIRST_RECHECK = 0.1
 from .errors import APIError, GoneError, MachineNotRunningError, NotFoundError, SistemoError
 
 
@@ -125,6 +132,10 @@ class Job:
     def wait(self, timeout: float | None = None, poll_interval: float = 1.0) -> "Job":
         """Block until the job reaches a terminal state, then return it.
 
+        Rechecks after 0.1 s, then 0.2, 0.4, … up to ``poll_interval`` (the
+        steady rate for a long job), so a fast command returns in about the
+        time it took rather than a whole interval later.
+
         The blocking happens **client-side**: each poll is a fast request, so no
         proxy between you and the API is ever holding a long connection.
 
@@ -132,6 +143,7 @@ class Job:
         not stop the job. Call :meth:`cancel` if that is what you meant.
         """
         deadline = None if timeout is None else time.monotonic() + timeout
+        delay = min(_FIRST_RECHECK, poll_interval)
         while True:
             if self.done:
                 return self
@@ -147,7 +159,7 @@ class Job:
             if self.done:
                 return self
             if deadline is None:
-                time.sleep(poll_interval)
+                time.sleep(delay)
             else:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -155,7 +167,8 @@ class Job:
                         f"job {self.id} is still {self.state} after {timeout}s "
                         f"(it is still running; poll it again or cancel it)"
                     )
-                time.sleep(min(poll_interval, remaining))
+                time.sleep(min(delay, remaining))
+            delay = min(delay * 2, poll_interval)
 
     def cancel(self) -> "Job":
         """Stop the job: SIGTERM, a short grace period, then SIGKILL.

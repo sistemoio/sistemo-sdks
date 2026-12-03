@@ -725,6 +725,11 @@ class SDKTest(unittest.TestCase):
         c.request("POST", "/v1/machines", {"name": "x"}, idempotency_key="k-burst")
         self.assertEqual(sum(1 for x in _MockAPI.log if x["path"] == "/v1/machines"), 7)
 
+    def test_default_rate_limit_wait_covers_a_full_create_queue(self) -> None:
+        """100 creates against the 1/s machine bucket queue for about 80 s, so a
+        60 s default left one create in each 10-way burst raising RateLimitError."""
+        self.assertEqual(Client(api_key="k", base_url=self.base).rate_limit_wait, 120.0)
+
     def test_429_wait_is_bounded_and_off_with_retries_off(self) -> None:
         from sistemo.errors import RateLimitError
 
