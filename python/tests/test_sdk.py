@@ -718,8 +718,8 @@ class SDKTest(unittest.TestCase):
         self.assertEqual(sum(1 for x in _MockAPI.log if x["path"] == "/v1/volumes"), 3)
 
     def test_a_burst_of_429s_is_waited_out_not_counted_as_retries(self) -> None:
-        """Audit AG: 10-way creates against the 1/s machine bucket raised after
-        3 tries. 429s now wait (Retry-After) for up to rate_limit_wait seconds."""
+        """10-way creates against the 1/s machine bucket need more than
+        3 tries. 429s wait (Retry-After) for up to rate_limit_wait seconds."""
         c = Client(api_key="k", base_url=self.base, max_retries=2, retry_backoff=0.01)
         _MockAPI.fail_queue = [{"status": 429, "body": {"detail": "slow down"}}] * 6
         c.request("POST", "/v1/machines", {"name": "x"}, idempotency_key="k-burst")
@@ -861,7 +861,7 @@ class SDKTest(unittest.TestCase):
         self.assertLessEqual(d, 60)
 
     def test_retry_delay_honours_retry_after_on_a_503(self) -> None:
-        """Audit AF4: the API sends Retry-After on every retryable 503; it was ignored."""
+        """The API sends Retry-After on every retryable 503."""
         from sistemo._client import retry_delay
         from sistemo.errors import APIError
 
@@ -1550,8 +1550,8 @@ class QuotaErrorMappingTest(unittest.TestCase):
 class VersionDriftTest(unittest.TestCase):
     """The version is stated in three places and all three must agree.
 
-    ⚠ The User-Agent is not cosmetic: the production API sits behind Cloudflare,
-    whose WAF rejects generic library UAs with a 403, so the UA string is what
+    ⚠ The User-Agent is not cosmetic: the API refuses generic
+    library UAs with a 403, so the UA string is what
     makes the SDK work at all. It carries the version, and before ``_version.py``
     it was an independent literal — while the release job only ever compared the
     git tag to ``pyproject.toml``. A release could therefore ship a package

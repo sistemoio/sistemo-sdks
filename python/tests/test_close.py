@@ -1,8 +1,5 @@
-"""close() keeps trying until the machine is deleted (audit AD1).
-
-Tearing down 20 machines in parallel after creating them, 11–13 close() calls
-raised RateLimitError and those machines stayed running and billed: close() got
-the client's ordinary 2 retries, and it sits in finally blocks nobody retries.
+"""close() keeps trying until the machine is deleted , also when
+many are torn down in parallel: it sits in finally blocks nobody retries.
 """
 
 import json
@@ -104,7 +101,7 @@ class CloseTest(unittest.TestCase):
 
 
 class ValidationEdgesTest(unittest.TestCase):
-    """Audit AD5: Python and JS refuse the same things, the same way."""
+    """Python and JS refuse the same things, the same way."""
 
     def test_empty_idempotency_key_is_refused(self):
         c = Client(api_key="k", base_url="http://127.0.0.1:9", max_retries=0)
@@ -112,8 +109,7 @@ class ValidationEdgesTest(unittest.TestCase):
             c.request("POST", "/v1/machines", {}, idempotency_key="")
 
     def test_sandbox_refuses_an_empty_idempotency_key_like_client(self):
-        """Audit AE2: Sandbox(idempotency_key="") was accepted (``or`` swapped in a
-        fresh key), while Client refused it. Refused before any request."""
+        """Refused before any request, as Client does."""
         with self.assertRaises(InvalidArgumentError):
             Sandbox(api_key="k", base_url="http://127.0.0.1:9", idempotency_key="")
 

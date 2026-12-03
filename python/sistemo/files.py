@@ -607,22 +607,27 @@ class Files:
 
     # --- signed URLs ---------------------------------------------------------
 
-    def _signed(self, path: str, op: str, expires_in: int) -> str:
-        out = self._sb._client.request(
-            "POST", self._url("/url", {}), {"path": path, "op": op, "expires_in": expires_in}
-        )
+    def _signed(self, path: str, op: str, expires_in: int, if_sha256: "str | None" = None) -> str:
+        body: dict = {"path": path, "op": op, "expires_in": expires_in}
+        if if_sha256 is not None:
+            body["if_sha256"] = if_sha256
+        out = self._sb._client.request("POST", self._url("/url", {}), body)
         if not out.get("url"):
             raise SistemoError("invalid response: no url")
         return str(out["url"])
 
-    def download_url(self, path: str, expires_in: int = 900) -> str:
+    def download_url(self, path: str, expires_in: int = 900, *, if_sha256: "str | None" = None) -> str:
         """A URL that downloads this one file with a plain GET and no API key.
 
         It works once, for ``expires_in`` seconds (at most 3600), while the
         sandbox keeps running. Whoever has it can use it, and a program that
-        previews links may spend it.
+        previews links may spend it. It also ends when the API key that made it is
+        revoked.
+
+        With ``if_sha256`` the URL delivers exactly that content or fails, even if
+        something in the sandbox replaces the file first.
         """
-        return self._signed(path, "download", expires_in)
+        return self._signed(path, "download", expires_in, if_sha256)
 
     def upload_url(self, path: str, expires_in: int = 900) -> str:
         """Like :meth:`download_url`, for one PUT of up to 32 MiB to ``path``."""

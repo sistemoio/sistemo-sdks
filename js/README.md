@@ -356,6 +356,11 @@ UTF-8 throws instead of replacing bytes.
 
 ## Changelog
 
+### 0.3.2
+
+- `downloadUrl(path, { ifSha256 })`: the URL delivers exactly that content or fails.
+- `downloadDir` checks every path in the archive before unpacking, whatever `tar` is installed, and removes the new directory if unpacking fails.
+
 ### 0.3.1
 
 - Command output (`output()`, `logs()`, `stream()` and `run()`) is read 1 MiB per request instead of 64 KiB, so a large output takes far fewer requests.

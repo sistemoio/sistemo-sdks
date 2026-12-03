@@ -1,5 +1,5 @@
-// close() keeps trying until the machine is deleted (audit AD1): 11–13 of 20
-// parallel close() calls threw on 429 and left those machines running and billed.
+// close() keeps trying until the machine is deleted , also when many
+// parallel close() calls meet 429s.
 import { createServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -81,7 +81,7 @@ describe("Sandbox.close", () => {
   });
 });
 
-describe("validation edges (audit AD5)", () => {
+describe("validation edges", () => {
   it("refuses an empty idempotency key, like Python", async () => {
     const c = new Client({ apiKey: "k", baseUrl: base, maxRetries: 0 });
     await assert.rejects(c.request("POST", "/v1/machines", {}, { idempotencyKey: "" }), SistemoError);

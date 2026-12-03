@@ -350,6 +350,11 @@ retried. `read` of text that is not UTF-8 raises instead of replacing bytes.
 
 ## Changelog
 
+### 0.3.2
+
+- `download_url(..., if_sha256=...)`: the URL delivers exactly that content or fails.
+- The API key is sent only to the API's own host, port and scheme, also when a redirect is followed.
+
 ### 0.3.1
 
 - Command output (`output()`, `logs()`, `stream()` and `run()`) is read 1 MiB per request instead of 64 KiB, so a large output takes far fewer requests.

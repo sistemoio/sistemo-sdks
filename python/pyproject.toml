@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sistemo"
-version = "0.3.1"
+version = "0.3.2"
 description = "Run AI agents and untrusted code in real isolated microVMs."
 readme = "README.md"
 requires-python = ">=3.9"

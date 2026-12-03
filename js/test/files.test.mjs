@@ -65,7 +65,7 @@ const server = createServer(async (req, res) => {
       return d.length ? { ...r, data: d.toString("base64") } : r;
     }) });
   }
-  if (route === "/url") { const b = JSON.parse(body); st.expiresIn = b.expires_in; return send(200, { url: `http://x/${b.op}${b.path}` }); }
+  if (route === "/url") { const b = JSON.parse(body); st.expiresIn = b.expires_in; st.ifSha256 = b.if_sha256; return send(200, { url: `http://x/${b.op}${b.path}` }); }
   const dir = (p) => ({ path: p, name: p, type: "dir", size: 0, mode: "0755", owner: "root", group: "root", mtime: "x" });
   if (route === "/mkdir") {
     const p = JSON.parse(body).path;
@@ -286,11 +286,15 @@ describe("files", () => {
       "hard link": "touch x && ln x y && tar -czf a.tgz x y",
       fifo: "mkfifo p && tar -czf a.tgz p",
       "dot dot": "mkdir s && touch evil && cd s && tar -P -czf ../a.tgz ../evil",
+      "dot dot inside": "mkdir -p s/t && touch evil && cd s && tar -P -czf ../a.tgz ./t/../../evil",
+      absolute: "touch evil && tar -P -czf a.tgz $PWD/evil",
+      "our own shape, with a hard link": "mkdir s && touch s/x && ln s/x s/y && tar -czf a.tgz -C s .",
     })) {
       const base = tmp();
       mkdirSync(join(base, "a"));
       await assert.rejects(withTar("", make(cmd)).downloadDir("/d", join(base, "a/b")), sdk.SistemoError, name);
       assert.ok(!existsSync(join(base, "evil")) && !existsSync(join(base, "a/evil")), name);
+      assert.ok(!existsSync(join(base, "a/b")), `${name}: refused before unpacking`);
     }
   });
 
@@ -341,6 +345,9 @@ describe("files", () => {
     assert.equal(st.expiresIn, 5);
     await f.downloadUrl("/a", { expiresIn: 7 });
     assert.equal(st.expiresIn, 7);
+    assert.equal(st.ifSha256, undefined);
+    await f.downloadUrl("/a", { ifSha256: "ab" });
+    assert.deepEqual([st.ifSha256, st.expiresIn], ["ab", 900]);
     await f.uploadUrl("/a", {});
     assert.equal(st.expiresIn, 900);
   });
