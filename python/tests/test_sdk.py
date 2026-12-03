@@ -653,7 +653,7 @@ class SDKTest(unittest.TestCase):
         self.assertIn("bad key", cm.exception.detail)
 
     def test_not_found_and_rate_limit(self) -> None:
-        c = Client(api_key="k", base_url=self.base, max_retries=0)
+        c = Client(api_key="k", base_url=self.base, max_retries=0, rate_limit_wait=0)
         _MockAPI.fail_next = {"status": 404, "body": {"detail": "nope"}}
         with self.assertRaises(NotFoundError):
             c.request("GET", "/v1/missing")
@@ -740,12 +740,103 @@ class SDKTest(unittest.TestCase):
             c.request("POST", "/v1/machines", {"name": "x"}, idempotency_key="k-bounded")
         _MockAPI.fail_queue = []
         _MockAPI.log.clear()
-        off = Client(api_key="k", base_url=self.base, max_retries=0)
+        # rate_limit_wait=0 is the switch: the first 429 raises, nothing is resent.
+        off = Client(api_key="k", base_url=self.base, max_retries=0, rate_limit_wait=0)
         _MockAPI.fail_queue = [{"status": 429, "body": {"detail": "slow down"}}]
         with self.assertRaises(RateLimitError):
             off.request("POST", "/v1/machines", {"name": "x"}, idempotency_key="k-off")
         self.assertEqual(sum(1 for x in _MockAPI.log if x["path"] == "/v1/machines"), 1)
         _MockAPI.fail_queue = []
+
+    # --- 0.3.3: a 429 is waited out on every call (run 25: snapshots, clones,
+    # exec starts, stop and secret binds raised RateLimitError under load) ---
+
+    def _fast(self) -> Client:
+        return Client(api_key="k", base_url=self.base, retry_backoff=0.01, retry_max_backoff=0.02)
+
+    @staticmethod
+    def _limited(n: int, retry_after: str = "0") -> list:
+        return [{"status": 429, "body": {"detail": "slow down", "code": "rate_limited"},
+                 "headers": {"Retry-After": retry_after}}] * n
+
+    def _sent(self, method: str, suffix: str) -> int:
+        return sum(1 for x in _MockAPI.log if x["method"] == method and x["path"].endswith(suffix))
+
+    def test_create_snapshot_waits_out_a_429(self) -> None:
+        sb = Sandbox(client=self._fast())
+        _MockAPI.fail_queue = self._limited(3)
+        self.assertEqual(sb.create_snapshot("s")["name"], "s")
+        self.assertEqual(self._sent("POST", "/snapshots"), 4)
+
+    def test_a_create_from_a_snapshot_waits_out_a_429_and_sends_the_snapshot(self) -> None:
+        c = self._fast()
+        _MockAPI.fail_queue = self._limited(3)
+        sb = Sandbox(client=c, snapshot_id="snap-1")
+        creates = [x for x in _MockAPI.log if x["method"] == "POST" and x["path"] == "/v1/machines"]
+        self.assertEqual(len(creates), 4)
+        self.assertEqual(creates[-1]["body"]["snapshot_id"], "snap-1")
+        self.assertNotIn("root_volume_id", creates[-1]["body"])
+        # One key for every attempt: the API replays it, so a retry never boots twice.
+        self.assertEqual(len({x["idem"] for x in creates}), 1)
+        self.assertEqual(sb.id, "m-1")
+
+    def test_snapshot_id_is_not_sent_when_not_given(self) -> None:
+        Sandbox(client=self._fast())
+        create = next(x for x in _MockAPI.log if x["path"] == "/v1/machines")
+        self.assertNotIn("snapshot_id", create["body"])
+
+    def test_an_exec_start_waits_out_a_429_with_the_same_id(self) -> None:
+        sb = Sandbox(client=self._fast())
+        _MockAPI.fail_queue = self._limited(3)
+        r = sb.run("echo hi")
+        starts = [x for x in _MockAPI.log if x["method"] == "POST" and x["path"].endswith("/execs")]
+        self.assertEqual(len(starts), 4)
+        self.assertEqual(len({x["body"]["exec_id"] for x in starts}), 1)
+        self.assertEqual(r.exit_code, 0)
+
+    def test_an_exec_start_is_still_not_retried_on_a_5xx(self) -> None:
+        # Counter-guard: only a 429 is "nothing ran". A coded 503 may follow a start.
+        sb = Sandbox(client=self._fast())
+        _MockAPI.fail_queue = [{"status": 503, "body": {"detail": "busy", "code": "no_host_available"},
+                                "headers": {"Retry-After": "0"}}]
+        with self.assertRaises(APIError) as cm:
+            sb.run("echo hi")
+        self.assertEqual(cm.exception.status, 503)
+        self.assertEqual(self._sent("POST", "/execs"), 1)
+
+    def test_a_post_without_a_key_waits_out_a_429_even_with_retries_off(self) -> None:
+        c = Client(api_key="k", base_url=self.base, max_retries=0, retry_backoff=0.01)
+        sb = Sandbox(client=self._fast())
+        _MockAPI.log.clear()
+        _MockAPI.fail_queue = self._limited(2)
+        c.request("POST", f"/v1/machines/{sb.id}/stop")
+        self.assertEqual(self._sent("POST", "/stop"), 3)
+
+    def test_a_post_without_a_key_is_still_not_retried_on_a_500(self) -> None:
+        # Counter-guard for the one above: the 429 rule must not widen 5xx retries.
+        c = self._fast()
+        _MockAPI.fail_queue = [{"status": 500, "body": {"detail": "boom"}}]
+        with self.assertRaises(APIError):
+            c.request("POST", "/v1/machines/m-x/stop")
+        self.assertEqual(self._sent("POST", "/stop"), 1)
+
+    def test_a_429_asking_for_longer_than_the_wait_raises_at_once(self) -> None:
+        # A daily file transfer limit answers 429 with Retry-After until midnight.
+        c = self._fast()
+        _MockAPI.fail_queue = self._limited(1, retry_after="3600")
+        t0 = time.monotonic()
+        with self.assertRaises(RateLimitError) as cm:
+            c.request("GET", "/v1/volumes")
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertEqual(cm.exception.retry_after, 60.0)  # still capped where it is shown
+        self.assertEqual(self._sent("GET", "/v1/volumes"), 1)
+
+    def test_a_429_within_the_wait_is_still_waited(self) -> None:
+        # Counter-guard: a short Retry-After is not mistaken for a long one.
+        c = Client(api_key="k", base_url=self.base, rate_limit_wait=5)
+        _MockAPI.fail_queue = self._limited(1, retry_after="1")
+        c.request("GET", "/v1/volumes")
+        self.assertEqual(self._sent("GET", "/v1/volumes"), 2)
 
     def test_retry_post_only_with_idempotency_key(self) -> None:
         c = Client(api_key="k", base_url=self.base, max_retries=2, retry_backoff=0.01)

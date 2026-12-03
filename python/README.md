@@ -103,6 +103,10 @@ is `GET /v1/quotas`: `tier`, `quotas` (used and limit per dimension), and
 
 Every request sends `X-Request-Id`. Quote `e.request_id` when you contact support.
 On `429`, the client honours `Retry-After` (capped at 60 s) from version 0.1.3.
+From 0.3.3 every call waits out a `429` for up to `rate_limit_wait` (default 120 s),
+exec starts and snapshots included, because a `429` means nothing was done. A
+`Retry-After` longer than the wait left (a daily file transfer limit) raises
+`RateLimitError` at once. Pass `rate_limit_wait=0` to raise on the first `429`.
 `e.retryable` and `e.doc_url` come from the API body when it sent them (`None` if it did not).
 
 Zero runtime dependencies (Python stdlib only). Apache-2.0.
@@ -232,8 +236,9 @@ with `job()`. If start raises
 `ExecStartUnconfirmed`, poll that id — do not start again.
 
 The 17th concurrent command is `TooManyExecsError` (`too_many_execs`): wait for
-one to finish; a new id does not help. `POST /execs` is never retried — not on
-HTTP 5xx/429, and not on a dropped connection. A dropped start is recovered by
+one to finish; a new id does not help. `POST /execs` is never retried on HTTP
+5xx or a dropped connection. A `429` is waited out: it was refused before
+anything ran. A dropped start is recovered by
 GET of the minted id (404 is retried for a few seconds — the API can 404 while
 still accepting the POST). If that GET also fails, `ExecStartUnconfirmed` carries it.
 
@@ -349,6 +354,12 @@ write appears complete or not at all, and is retried safely; `remove` is never
 retried. `read` of text that is not UTF-8 raises instead of replacing bytes.
 
 ## Changelog
+
+### 0.3.3
+
+- Every call waits out a `429` after `Retry-After` for up to `rate_limit_wait`, also an exec start, `create_snapshot`, a create from a snapshot, `stop`, `secrets.bind` and file calls. A `429` means the API did nothing, so sending it again is always safe. Before, only creates, GETs, DELETEs and calls with an idempotency key waited, and the others raised `RateLimitError` at once under load.
+- A `429` whose `Retry-After` is longer than the wait left raises at once instead of waiting for nothing.
+- `Sandbox(snapshot_id=...)` creates a machine from a snapshot.
 
 ### 0.3.2
 

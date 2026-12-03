@@ -109,6 +109,7 @@ class Sandbox:
         stack: str = "base",
         metadata: dict | None = None,
         root_volume_id: str = "",
+        snapshot_id: str = "",
         idempotency_key: str | None = None,
         network: str | None = None,
         allow: list[str] | None = None,
@@ -120,6 +121,9 @@ class Sandbox:
         (HTTP and HTTPS only; an empty list means no outbound access). Omit it
         for the default open network. Creating from a ``root_volume_id`` whose
         machine was locked needs an explicit ``network``.
+
+        ``snapshot_id`` creates the machine from a snapshot's disk (a clone; the
+        snapshot stays). It cannot be combined with ``root_volume_id``.
 
         ``secrets`` binds secrets by name; each becomes an environment variable
         of that name in this machine's commands. A **box** secret's variable
@@ -145,6 +149,8 @@ class Sandbox:
         # fresh template clone. Size/stack come from the volume.
         if root_volume_id:
             body["root_volume_id"] = root_volume_id
+        if snapshot_id:
+            body["snapshot_id"] = snapshot_id
         # ⚠ Sent only when given: a create without them is byte-for-byte the
         # request 0.1.x made, so the open default stays the server's default.
         if network is not None:
@@ -234,8 +240,9 @@ class Sandbox:
         and the API never holds the connection for the whole command.
 
         ``env`` and ``cwd`` are sent only when set, so option-less starts still
-        work on older guest agents. HTTP 5xx/429 and dropped connections on
-        start are **not** retried (replaying would re-run the script). A dropped
+        work on older guest agents. HTTP 5xx and dropped connections on
+        start are **not** retried (replaying would re-run the script). A ``429``
+        is waited out: the API refused it before anything ran. A dropped
         start is recovered by GET of the minted id (404 is retried for a few
         seconds — the API can 404 while still accepting the POST). If start is
         unconfirmed, this still waits on that id. If the machine stops while
@@ -608,7 +615,9 @@ class Sandbox:
         attempt = 0
         while True:
             try:
-                self._client.request("DELETE", path, max_retries=0)
+                # ⚠ _rate_limit_wait=0: this loop waits out 429s itself, against
+                # close()'s own deadline. Waiting inside request() too would ignore it.
+                self._client.request("DELETE", path, max_retries=0, _rate_limit_wait=0)
                 return
             except NotFoundError:
                 return  # already deleted — e.g. an earlier attempt whose answer was lost
