@@ -248,6 +248,8 @@ export class FileTooLargeError extends APIError {}
 export class PreconditionFailedError extends APIError {}
 /** The bytes do not match their SHA-256. */
 export class FileIntegrityError extends SistemoError {}
+/** A text read of a file that is not UTF-8. Read it with `"bytes"` instead; `cause` is the decoder's error. */
+export class FileEncodingError extends SistemoError {}
 /**
  * An upload stopped part way. Nothing at the target path has changed. Pass this
  * error as `resume` to {@link SandboxFiles.upload} to go on from where it stopped,
@@ -361,6 +363,35 @@ function withQuery(path: string, opts?: { cursor?: string; limit?: number }): st
 }
 
 const RETRY_AFTER_CAP_SEC = 60;
+
+/** Options for {@link Sandbox.run} / {@link Sandbox.start} given as the second argument. */
+export interface RunOptions {
+  /** Seconds, a whole number from 1 to 86400 (default 120). */
+  timeout?: number;
+  env?: Record<string, string>;
+  cwd?: string;
+}
+
+/**
+ * The run/start arguments, also when the second one is an options object.
+ *
+ * ⚠ `run(script, { timeout: 30 })` reads naturally, and it used to send the
+ * object as `timeout_sec`: a 400 from the server about a JSON object. Both forms
+ * work now, and a timeout that is not a whole number is refused before sending.
+ */
+function runArgs<O extends object>(t: number | (RunOptions & O) | undefined, opts: O): [number, O] {
+  let timeout = t;
+  if (t !== null && typeof t === "object") {
+    const { timeout: sec, ...rest } = t as RunOptions & O;
+    timeout = sec ?? 120;
+    opts = { ...opts, ...rest } as O;
+  }
+  if (timeout === undefined) timeout = 120;
+  if (typeof timeout !== "number" || !Number.isInteger(timeout)) {
+    throw new InvalidArgumentError(`timeout must be a whole number of seconds, not ${JSON.stringify(timeout)}`);
+  }
+  return [timeout, opts];
+}
 
 /** Seconds from a Retry-After header (delta-seconds or HTTP-date), capped at `cap` (60). */
 export function parseRetryAfter(
@@ -1207,7 +1238,14 @@ export class SandboxFiles {
       if (opts.expectedSha256 !== undefined && (await sha256Hex(out)) !== opts.expectedSha256.toLowerCase()) {
         throw new FileIntegrityError(`${path} does not have the expected sha256`);
       }
-      return format === "bytes" ? out : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(out);
+      if (format === "bytes") return out;
+      try {
+        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(out);
+      } catch (e) {
+        // ⚠ The decoder throws a plain TypeError, which no `instanceof SistemoError`
+        // check catches. Nothing is replaced either way: the bytes are not text.
+        throw new FileEncodingError(`${path} is not UTF-8 text; read it with "bytes"`, { cause: e });
+      }
     }
     throw new FileChangedError(`${path} kept changing while it was read`);
   }
@@ -1806,9 +1844,10 @@ export class Sandbox {
    */
   async run(
     script: string,
-    timeoutSec = 120,
+    timeoutSec: number | RunOptions = 120,
     opts: { env?: Record<string, string>; cwd?: string } = {},
   ): Promise<ExecResult> {
+    [timeoutSec, opts] = runArgs(timeoutSec, opts);
     const execId = newIdempotencyKey();
     let job: Job;
     try {
@@ -1866,9 +1905,10 @@ export class Sandbox {
    */
   async start(
     script: string,
-    timeoutSec = 120,
+    timeoutSec: number | (RunOptions & { execId?: string }) = 120,
     opts: { execId?: string; env?: Record<string, string>; cwd?: string } = {},
   ): Promise<Job> {
+    [timeoutSec, opts] = runArgs(timeoutSec, opts);
     if (opts.execId === "") {
       // "" used to be sent as-is here and to mean "mint one" in Python. Neither is a
       // choice anyone makes on purpose: refuse it, before anything is sent.
