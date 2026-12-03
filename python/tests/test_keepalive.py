@@ -84,6 +84,15 @@ class KeepAliveTest(unittest.TestCase):
         self.assertEqual(len(self.state.requests), 5)
         self.assertEqual(self.state.connections, 1, "each request opened its own connection")
 
+    def test_an_unsafe_post_works_on_a_kept_connection(self) -> None:
+        """⚠ On Python 3.9 and 3.10 the second request on a connection reached
+        the server and then raised, so a command start ran AND failed."""
+        self.client.request("GET", "/v1/a")
+        for _ in range(2):
+            self.assertTrue(self.client.request("POST", "/v1/machines/m/execs", {"script": "x"})["ok"])
+        self.assertEqual(len([r for r in self.state.requests if r[0] == "POST"]), 2)
+        self.assertEqual(self.state.connections, 1)
+
     def test_a_dropped_connection_is_replaced_for_a_safe_call(self) -> None:
         self.state.drop_after_response = True
         self.client.request("GET", "/v1/a")

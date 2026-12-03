@@ -188,6 +188,11 @@ def _read_by(resp: Any, deadline: float) -> bytes:
     data = b"".join(chunks)
     if inner.length:  # bytes promised by Content-Length that never came
         raise http.client.IncompleteRead(data, inner.length)
+    # ⚠ On Python 3.9 and 3.10 read1() does not mark a Content-Length response
+    # finished at its last byte. The next request on a kept-alive connection was
+    # then SENT, and getresponse() raised ResponseNotReady instead of reading
+    # the answer. Closing the response leaves a kept-alive socket open.
+    inner.close()
     return data
 
 
