@@ -253,5 +253,58 @@ class _NoTLS:
         return sock
 
 
+
+class TestRedirects(unittest.TestCase):
+    """The API key is sent to the API's own origin only."""
+
+    def _serve(self, location=None):
+        seen = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                return
+
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                if location and self.path == "/v1/start":
+                    self.send_response(302)
+                    self.send_header("Location", location(self.server.server_port))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_port, seen
+
+    def _get(self, port):
+        with mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"}):
+            Client(api_key="sk_test_x", base_url=f"http://127.0.0.1:{port}").request("GET", "/v1/start")
+
+    def test_another_origin_never_gets_the_key(self):
+        other, got = self._serve()
+        for host in ("127.0.0.1", "localhost"):
+            port, _ = self._serve(lambda _p, host=host: f"http://{host}:{other}/v1/end")
+            self._get(port)
+        self.assertEqual(got, [("/v1/end", None)] * 2)
+
+    def test_the_same_origin_still_does(self):
+        port, seen = self._serve(lambda p: f"http://127.0.0.1:{p}/v1/end")
+        self._get(port)
+        self.assertEqual(seen[-1], ("/v1/end", "Bearer sk_test_x"))
+
+    def test_a_change_of_scheme_is_another_origin(self):
+        from sistemo._client import _origin
+
+        self.assertNotEqual(_origin("https://api.test/a"), _origin("http://api.test/a"))
+        self.assertEqual(_origin("https://api.test/a"), _origin("https://API.test:443/b"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -479,6 +480,11 @@ class FilesTest(unittest.TestCase):
     def test_signed_urls(self):
         self.assertEqual(self.f.download_url("/a"), "http://x/download/a")
         self.assertEqual(self.f.upload_url("/a", expires_in=5), "http://x/upload/a")
+        with mock.patch.object(self.f._sb._client, "request", return_value={"url": "u"}) as req:
+            self.f.download_url("/a")
+            self.assertNotIn("if_sha256", req.call_args[0][2])  # an older API refuses unknown fields
+            self.f.download_url("/a", if_sha256="ab")
+            self.assertEqual(req.call_args[0][2]["if_sha256"], "ab")
 
     def test_bad_arguments_send_nothing(self):
         with self.assertRaises(sistemo.InvalidArgumentError):

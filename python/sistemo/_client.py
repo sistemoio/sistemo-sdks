@@ -224,6 +224,23 @@ def _qs(path: str, **params: Any) -> str:
     return path + "?" + urllib.parse.urlencode(pairs)
 
 
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    """Follows redirects. Another host, port or scheme is another party and gets no
+    ``Authorization`` header, as in ``fetch`` and curl.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(new.full_url) != _origin(req.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+def _origin(url: str) -> "tuple[str, str | None, int | None]":
+    p = urllib.parse.urlsplit(url)
+    return p.scheme, p.hostname, p.port or {"https": 443, "http": 80}.get(p.scheme)
+
+
 class Client:
     """Low-level API client. Most users want :class:`sistemo.Sandbox` instead.
 
@@ -568,7 +585,7 @@ class Client:
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         remaining = max(0.001, deadline - time.monotonic())
         try:
-            with urllib.request.urlopen(req, timeout=remaining) as resp:
+            with urllib.request.build_opener(_Redirects).open(req, timeout=remaining) as resp:
                 return resp.status, resp.headers, _read_by(resp, deadline)
         except urllib.error.HTTPError as e:
             # ⚠ e.read() can IncompleteRead the same way resp.read() can.

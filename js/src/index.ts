@@ -17,7 +17,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the production WAF (Cloudflare) blocks generic
 // library UAs with a 403. Browsers ignore attempts to set User-Agent and send
 // their own (which the WAF allows), so this is a no-op there.
-const USER_AGENT = "@sistemo/sdk/0.3.1";
+const USER_AGENT = "@sistemo/sdk/0.3.2";
 
 /** One page of command output: the most the API gives in one answer. */
 const OUTPUT_PAGE = 1 << 20;
@@ -1481,18 +1481,29 @@ export class SandboxFiles {
         throw new SistemoError(`refused to unpack the sandbox's archive: ${why}`);
       }
       const { execFile } = await nodeModule("node:child_process");
-      const listing: string = await new Promise((resolve, reject) =>
-        execFile("tar", ["-tvzf", local], { maxBuffer: 256 << 20, env: { LC_ALL: "C", PATH: (globalThis as { process?: { env?: Record<string, string> } }).process?.env?.PATH } },
+      const list = (flags: string): Promise<string> => new Promise((resolve, reject) =>
+        execFile("tar", [flags, local], { maxBuffer: 256 << 20, env: { LC_ALL: "C", PATH: (globalThis as { process?: { env?: Record<string, string> } }).process?.env?.PATH } },
           (err: Error | null, out: string) => (err ? reject(new SistemoError(`the sandbox's archive is unreadable: ${err.message}`)) : resolve(out))),
       );
-      // The first column is the type: "-" a file, "d" a directory.
-      if (listing.split("\n").length - 1 > DIR_ENTRIES) {
+      const names = (await list("-tzf")).split(/\r?\n/).slice(0, -1);
+      const lines = (await list("-tvzf")).split(/\r?\n/).slice(0, -1);
+      if (names.length > DIR_ENTRIES) {
         throw new SistemoError(`refused to unpack the sandbox's archive: more than ${DIR_ENTRIES} entries`);
       }
-      const odd = listing.split("\n").find((l) => l && !/^[-d]/.test(l));
+      // Our own archives hold "./" names only. Checked here because `tar` differs per system.
+      const out = names.find((n) => !/^\.(\/|$)/.test(n) || n.split(/[\\/]/).includes(".."));
+      if (out !== undefined) throw new SistemoError(`refused to unpack the sandbox's archive: it names a path outside it (${out.slice(0, 200)})`);
+      // The first column is the type: "-" a file, "d" a directory. A line that does not
+      // end in the entry's own name ends in a link's target (bsdtar shows a hard link as a file).
+      const odd = lines.length !== names.length ? "unreadable" : lines.find((l, i) => !/^[-d]/.test(l) || !l.endsWith(" " + names[i]));
       if (odd) throw new SistemoError(`refused to unpack the sandbox's archive: it holds a link or a special file (${odd.slice(0, 200)})`);
       await fs.mkdir(localDir, { recursive: false });
-      await this.localTar(["-xzf", local, "--no-same-owner", "-C", localDir]);
+      try {
+        await this.localTar(["-xzf", local, "--no-same-owner", "-C", localDir]);
+      } catch (e) {
+        await fs.rm(localDir, { recursive: true, force: true }); // created above, so all of it is ours
+        throw e;
+      }
       return digest;
     });
   }
@@ -1571,9 +1582,11 @@ export class SandboxFiles {
 
   // --- signed URLs ---
 
-  private async signed(path: string, op: string, expiresIn: number | { expiresIn?: number }): Promise<string> {
-    const seconds = typeof expiresIn === "object" ? (expiresIn.expiresIn ?? 900) : expiresIn;
-    const { url } = await this.client.request<{ url?: string }>("POST", this.url("/url"), { path, op, expires_in: seconds });
+  private async signed(path: string, op: string, expiresIn: number | { expiresIn?: number; ifSha256?: string }): Promise<string> {
+    const opts = typeof expiresIn === "object" ? expiresIn : { expiresIn };
+    const { url } = await this.client.request<{ url?: string }>("POST", this.url("/url"), {
+      path, op, expires_in: opts.expiresIn ?? 900, if_sha256: opts.ifSha256,
+    });
     if (!url) throw new SistemoError("invalid response: no url");
     return url;
   }
@@ -1581,9 +1594,13 @@ export class SandboxFiles {
   /**
    * A URL that downloads this one file with a plain GET and no API key. It works
    * once, for `expiresIn` seconds (at most 3600; also as `{ expiresIn }`), while the sandbox keeps running.
-   * Whoever has it can use it, and a program that previews links may spend it.
+   * Whoever has it can use it, and a program that previews links may spend it. It
+   * also ends when the API key that made it is revoked.
+   *
+   * With `ifSha256` the URL delivers exactly that content or fails, even if
+   * something in the sandbox replaces the file first.
    */
-  downloadUrl(path: string, expiresIn: number | { expiresIn?: number } = 900): Promise<string> {
+  downloadUrl(path: string, expiresIn: number | { expiresIn?: number; ifSha256?: string } = 900): Promise<string> {
     return this.signed(path, "download", expiresIn);
   }
 
