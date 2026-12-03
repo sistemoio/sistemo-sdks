@@ -27,6 +27,8 @@ class _State:
         # Receive a POST, then drop the connection without answering: the
         # case where a replay would run the command a second time.
         self.post_vanishes = False
+        # The same for a DELETE: it was done, and the answer was lost.
+        self.delete_vanishes = False
 
 
 def _server(state: _State) -> ThreadingHTTPServer:
@@ -47,7 +49,9 @@ def _server(state: _State) -> ThreadingHTTPServer:
                 self.rfile.read(n)
             with state.lock:
                 state.requests.append((self.command, self.path))
-            if self.command == "POST" and state.post_vanishes:
+            if (self.command == "POST" and state.post_vanishes) or (
+                self.command == "DELETE" and state.delete_vanishes
+            ):
                 self.close_connection = True
                 return
             body = json.dumps({"ok": True, "path": self.path}).encode()
@@ -62,6 +66,7 @@ def _server(state: _State) -> ThreadingHTTPServer:
 
         do_GET = _answer
         do_POST = _answer
+        do_DELETE = _answer
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     srv.daemon_threads = True
@@ -98,6 +103,16 @@ class KeepAliveTest(unittest.TestCase):
         self.client.request("GET", "/v1/a")
         self.assertTrue(self.client.request("GET", "/v1/b")["ok"])
         self.assertEqual([p for _, p in self.state.requests], ["/v1/a", "/v1/b"])
+
+    def test_max_retries_0_is_never_sent_twice_on_a_kept_connection(self) -> None:
+        """⚠ 0.3.0 resent a DELETE after a dropped connection even with
+        max_retries=0. files.remove uses it because a second delete could remove
+        a file created at that path since."""
+        self.client.request("GET", "/v1/a")
+        self.state.delete_vanishes = True
+        with self.assertRaises(SistemoError):
+            self.client.request("DELETE", "/v1/f", max_retries=0)
+        self.assertEqual(len([r for r in self.state.requests if r[0] == "DELETE"]), 1)
 
     def test_an_unsafe_post_is_never_sent_twice_on_a_kept_connection(self) -> None:
         """⚠ A POST without an Idempotency-Key (a command start) is never

@@ -356,9 +356,13 @@ UTF-8 throws instead of replacing bytes.
 
 ## Changelog
 
+### 0.3.1
+
+- `downloadUrl` and `uploadUrl` also take `{ expiresIn: seconds }`, like the other file options. A plain number still works.
+
 ### 0.3.0
 
-- New: `sb.files` — `read`, `write`, `list`, `getInfo`, `exists`, `makeDir`, `rename`, `remove` and `chmod` for files in a running sandbox, with SHA-256 checks and `ifAbsent` / `ifSha256` conditions. Needs file access to be enabled for your account.
+- New: `sb.files` — `read`, `write`, `list`, `getInfo`, `exists`, `makeDir`, `rename`, `remove` and `chmod` for files in a running sandbox, with SHA-256 checks and `ifAbsent` / `ifSha256` conditions.
 - New: `upload` / `download` (streamed, with progress, cancel and resume), `uploadDir` / `downloadDir`, `writeFiles` / `readFiles`, and single-use `downloadUrl` / `uploadUrl`.
 - `run()` and `wait()` on a command recheck after 0.1 s, then 0.2, 0.4 and so on up to `pollIntervalMs` (1 s). A command that finishes in milliseconds no longer waits up to a second for its result; long-running commands are still checked once per `pollIntervalMs`.
 - Rate-limit waits default to 120 seconds (`rateLimitWaitMs`, default 120000; was 60). A burst of 100 creates against the 1/s machine limit queues for about 80 seconds, so with the old default one create in a 10-way burst could still raise `RateLimitError`. Pass a smaller value to fail faster.

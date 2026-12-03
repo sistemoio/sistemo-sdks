@@ -17,7 +17,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the production WAF (Cloudflare) blocks generic
 // library UAs with a 403. Browsers ignore attempts to set User-Agent and send
 // their own (which the WAF allows), so this is a no-op there.
-const USER_AGENT = "@sistemo/sdk/0.3.0";
+const USER_AGENT = "@sistemo/sdk/0.3.1";
 
 /**
  * After a POST /execs whose ACK was lost, GET of the minted id retries 404
@@ -1568,23 +1568,24 @@ export class SandboxFiles {
 
   // --- signed URLs ---
 
-  private async signed(path: string, op: string, expiresIn: number): Promise<string> {
-    const { url } = await this.client.request<{ url?: string }>("POST", this.url("/url"), { path, op, expires_in: expiresIn });
+  private async signed(path: string, op: string, expiresIn: number | { expiresIn?: number }): Promise<string> {
+    const seconds = typeof expiresIn === "object" ? (expiresIn.expiresIn ?? 900) : expiresIn;
+    const { url } = await this.client.request<{ url?: string }>("POST", this.url("/url"), { path, op, expires_in: seconds });
     if (!url) throw new SistemoError("invalid response: no url");
     return url;
   }
 
   /**
    * A URL that downloads this one file with a plain GET and no API key. It works
-   * once, for `expiresIn` seconds (at most 3600), while the sandbox keeps running.
+   * once, for `expiresIn` seconds (at most 3600; also as `{ expiresIn }`), while the sandbox keeps running.
    * Whoever has it can use it, and a program that previews links may spend it.
    */
-  downloadUrl(path: string, expiresIn = 900): Promise<string> {
+  downloadUrl(path: string, expiresIn: number | { expiresIn?: number } = 900): Promise<string> {
     return this.signed(path, "download", expiresIn);
   }
 
   /** Like {@link downloadUrl}, for one PUT of up to 32 MiB to `path`. */
-  uploadUrl(path: string, expiresIn = 900): Promise<string> {
+  uploadUrl(path: string, expiresIn: number | { expiresIn?: number } = 900): Promise<string> {
     return this.signed(path, "upload", expiresIn);
   }
 }

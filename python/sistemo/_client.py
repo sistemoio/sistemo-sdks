@@ -338,7 +338,7 @@ class Client:
             try:
                 return self._once(
                     method_u, path, body, headers=hdrs, idempotency_key=idempotency_key,
-                    raw_body=_raw, want_raw=_want_raw,
+                    raw_body=_raw, want_raw=_want_raw, resend=max_retries != 0,
                 )
             except APIError as e:
                 if retries == 0 or not self._should_retry_http(
@@ -381,6 +381,7 @@ class Client:
         idempotency_key: str | None,
         raw_body: bytes | None = None,
         want_raw: bool = False,
+        resend: bool = True,
     ) -> Any:
         data = json.dumps(body).encode("utf-8") if body is not None else raw_body
         hdrs: dict[str, str] = {
@@ -402,7 +403,9 @@ class Client:
         try:
             status, resp_headers, raw = self._exchange(
                 method, self.base_url + path, data, hdrs, deadline,
-                replay_safe=self._retry_safe(method, idempotency_key),
+                # ⚠ resend is False for a call made with max_retries=0: a dropped
+                # kept-alive connection is no reason to send that one twice either.
+                replay_safe=resend and self._retry_safe(method, idempotency_key),
             )
         except (socket.timeout, TimeoutError) as e:
             # ⚠ socket.timeout is only an alias of TimeoutError from Python 3.10;

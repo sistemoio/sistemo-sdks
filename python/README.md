@@ -350,9 +350,13 @@ retried. `read` of text that is not UTF-8 raises instead of replacing bytes.
 
 ## Changelog
 
+### 0.3.1
+
+- Fix: `sb.files.remove` (and any call with `max_retries=0`) could be sent twice if the connection dropped before the answer. The second one reported `FileNotFoundError` for a file that had been removed. It is now sent once; a lost answer raises a connection error, so check with `exists`.
+
 ### 0.3.0
 
-- New: `sb.files` — `read`, `write`, `list`, `get_info`, `exists`, `make_dir`, `rename`, `remove` and `chmod` for files in a running sandbox, with SHA-256 checks and `if_absent` / `if_sha256` conditions. Needs file access to be enabled for your account.
+- New: `sb.files` — `read`, `write`, `list`, `get_info`, `exists`, `make_dir`, `rename`, `remove` and `chmod` for files in a running sandbox, with SHA-256 checks and `if_absent` / `if_sha256` conditions.
 - New: `upload` / `download` (streamed, with progress, cancel and resume), `upload_dir` / `download_dir`, `write_files` / `read_files`, and single-use `download_url` / `upload_url`.
 - `machine_disk_full` is also exported as `MachineDiskFullError` and `NotEnoughSpaceError`.
 - Requests reuse one kept-alive connection per thread instead of opening a new one each time, which saved about 0.25 s on every call after the first (measured: 0.34 s → 0.09 s per request). `sb.run()` makes three or more calls, so commands return noticeably sooner. A configured HTTP(S) proxy is still honoured. A command start is never sent twice: after a dropped connection it is not retried. `Client` can be closed with `close()` or used as `with Client() as c:`.
