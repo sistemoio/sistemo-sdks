@@ -237,8 +237,7 @@ describe("start semantics", () => {
     assert.equal(job.id, ids[0]);
   });
 
-  // ⚠ Audit AF2 (0.2.4): a reused execId returned the OLD job and the new
-  // command never ran. The POST is sent once, so a 409 means the caller reused it.
+  // ⚠ A reused execId is an error, never the old job. The POST is sent once, so a 409 means the caller reused it.
   for (const code of ["exec_id_in_use", "conflict", undefined]) {
     it(`a reused execId (${code}) throws, never the old job`, async () => {
       scene.startStatus = 409;

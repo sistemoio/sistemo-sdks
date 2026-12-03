@@ -1,6 +1,5 @@
-// Every error class reports its own name in e.name (logs, stack traces). Audit
-// run 23: a RateLimitError showed up as "APIError" because only the base class
-// set a name. Walks every exported SistemoError subclass, so a new class added
+// Every error class reports its own name in e.name (logs, stack traces).
+// Walks every exported SistemoError subclass, so a new class added
 // without a name fails here.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";

@@ -14,9 +14,9 @@
 const DEFAULT_BASE_URL = "https://api.sistemo.io";
 
 // Sent on every request from non-browser runtimes (Node/Bun/Deno). A real
-// User-Agent is required: the production WAF (Cloudflare) blocks generic
-// library UAs with a 403. Browsers ignore attempts to set User-Agent and send
-// their own (which the WAF allows), so this is a no-op there.
+// User-Agent is required: the API refuses generic library UAs with a 403.
+// Browsers ignore attempts to set User-Agent and send their own, so this is a
+// no-op there.
 const USER_AGENT = "@sistemo/sdk/0.3.2";
 
 /** One page of command output: the most the API gives in one answer. */
@@ -395,7 +395,7 @@ export function retryDelayMs(
       if (err.status === 429) delay = Math.max(delay, base);
     } else {
       // Spread over up to half as long again as Retry-After, so callers refused
-      // by the same limit do not all return in the same instant (audit Z5).
+      // by the same limit do not all return in the same instant.
       const spread = err.retryAfter * 1000 * (1 + 0.5 * rand());
       delay = Math.min(Math.max(delay, spread), RETRY_AFTER_CAP_SEC * 1000);
     }
@@ -506,9 +506,8 @@ export class Client {
 
     // ⚠ A 429 does not spend maxRetries. It means "nothing was done, come back
     // after Retry-After", and a burst (10 creates at once against the 1/s
-    // machine bucket) needs more than two tries to drain: with three attempts a
-    // third of such creates threw (audit AG, T1 67%). While retries are on at
-    // all, 429s are waited out for up to rateLimitWaitMs, as close() already does.
+    // machine bucket) needs more than two tries to drain: three attempts are
+    // not enough. While retries are on at all, 429s are waited out for up to rateLimitWaitMs, as close() already does.
     let attempt = 0;
     let limited = 0;
     let limitDeadline: number | undefined;
@@ -2006,9 +2005,8 @@ export class Sandbox {
    * throws only when it truly could not delete in time, or the API refused for a
    * reason waiting cannot fix (e.g. the machine has snapshots).
    *
-   * ⚠ It used to get the client's ordinary 2 retries: tearing down 20 machines
-   * in parallel after creating them, 11–13 `close()` calls threw and those
-   * machines stayed running and billed (audit AD1).
+   * ⚠ Not the client's ordinary 2 retries: tearing down many machines in parallel
+   * needs more, and a machine that is not deleted keeps running and is billed.
    */
   async close(preserveStorage = false, opts: { timeoutMs?: number } = {}): Promise<void> {
     const q = preserveStorage ? "?preserve_storage=true" : "";

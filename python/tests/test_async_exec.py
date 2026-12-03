@@ -267,7 +267,7 @@ class AsyncExecTest(unittest.TestCase):
         self.assertEqual(job.id, keys[0])
 
     def test_start_reused_exec_id_raises(self):
-        """⚠ A reused exec_id is an error, never the old job (audit AF2, 0.2.4).
+        """⚠ A reused exec_id is an error, never the old job.
 
         The POST is sent once, so a 409 means the caller reused the id; returning
         the existing job silently dropped the new command.
@@ -493,8 +493,7 @@ class AsyncExecTest(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 1.0)
 
     def test_wait_rechecks_fast_then_backs_off_to_the_interval(self):
-        """A fixed 1 s interval made every fast command cost ~1 s (E2B
-        comparison, 2026-12-01). Rechecks start at 0.1 s and double up to
+        """A fixed 1 s interval made every fast command cost ~1 s. Rechecks start at 0.1 s and double up to
         poll_interval, which stays the steady rate for long jobs."""
         from sistemo import jobs as jobs_mod
         j = Job(self.sandbox(), job_rec("running"))

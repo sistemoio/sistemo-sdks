@@ -60,7 +60,7 @@ block) destroys it — a sandbox left running keeps costing money.
 
 ## Things that look removable but are not
 
-- **The `User-Agent` header.** The managed API is behind a WAF that rejects
+- **The `User-Agent` header.** The managed API refuses
   generic library user-agents with a 403. Without a real UA the Python SDK is
   100% broken against production, and no local or mock test can reproduce it.
 - **The version is single-sourced.** Python derives its UA from

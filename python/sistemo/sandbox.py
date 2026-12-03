@@ -598,9 +598,8 @@ class Sandbox:
         closed. Raises only when it truly could not delete it in time, or the API
         refused for a reason waiting cannot fix (e.g. it has snapshots).
 
-        ⚠ It used to get the client's ordinary 2 retries: tearing down 20
-        machines in parallel after creating them, 11–13 ``close()`` calls raised
-        RateLimitError and those machines stayed running and billed (audit AD1).
+        ⚠ Not the client's ordinary 2 retries: tearing down many machines in
+        parallel needs more, and one that is not deleted keeps running and is billed.
         ``close()`` sits in ``finally`` blocks that nobody wraps in a retry.
         """
         query = "?preserve_storage=true" if preserve_storage else ""

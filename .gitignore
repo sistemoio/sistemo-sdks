@@ -31,23 +31,7 @@ Thumbs.db
 .vscode/
 *.swp
 
-# --- ⚠ founder-only, never published ---------------------------------------
-# MAINTAINERS.md is an internal ops document, not customer documentation: it
-# names production infrastructure, hosting providers, deploy prerequisites and
-# the private repo layout. None of that is a credential, but it is fleet
-# topology — the same class of fact this product deliberately strips from its own
-# API responses (`Machine.HostWireGuardIP` is `json:"-"` precisely so tenants
-# cannot learn it). Publishing it in the SDK repo would hand it over anyway.
-#
-# ⚠ And keep this comment vague. The first draft of it named the exact address
-# it was written to protect, which would have published the thing the ignore
-# rule exists to withhold.
-#
-# It stays HERE, beside the code it describes, so it does not rot in a folder
-# nobody opens. Outside contributors get CONTRIBUTING.md instead.
-#
-# ⚠ If you ever need it in a repo, put it in the PRIVATE one — never this one,
-# and never via `git add -f`.
+# --- local notes ---
 MAINTAINERS.md
 
 # --- ⚠ never commit credentials -------------------------------------------

@@ -503,7 +503,7 @@ describe("Client", () => {
     assert.equal(state.log.filter((l) => l.path === "/v1/volumes").length, 3);
   });
 
-  // Audit AG: 10-way creates against the 1/s machine bucket threw after 3 tries.
+  // 10-way creates against the 1/s machine bucket need more than 3 tries.
   it("a burst of 429s is waited out, not counted as retries", async () => {
     const c = new Client({ apiKey: "k", baseUrl, maxRetries: 2, retryBackoffMs: 5 });
     state.failQueue = Array.from({ length: 6 }, () => ({ status: 429, body: { detail: "slow" } }));
@@ -1051,7 +1051,7 @@ describe("request id and Retry-After", () => {
     }
   });
 
-  it("retryDelayMs honours Retry-After on a 503 (audit AF4)", () => {
+  it("retryDelayMs honours Retry-After on a 503", () => {
     const err = new APIError(503, "busy", "no_host_available", {}, { retryAfter: 5 });
     assert.ok(retryDelayMs(0, 10, 8000, err, () => 0.5) >= 5000);
     const bare = new APIError(503, "busy", "no_host_available", {});
@@ -1433,7 +1433,7 @@ describe("0.1.8 surface", () => {
     assert.deepEqual((await c.listSnapshots()).snapshots, []);
   });
 
-  it("asyncDispose closes, and gets through a transient close error (audit AD1)", async () => {
+  it("asyncDispose closes, and gets through a transient close error", async () => {
     const sb = await Sandbox.create({ apiKey: "k", baseUrl });
     const id = sb.id;
     await sb[Symbol.asyncDispose]();
@@ -1493,8 +1493,8 @@ describe("version drift", () => {
   // The version is stated in two places that must agree: package.json and the
   // User-Agent literal in src/index.ts.
   //
-  // ⚠ The UA is not cosmetic. The production API sits behind Cloudflare, whose
-  // WAF rejects generic library UAs with a 403, so this string is what makes the
+  // ⚠ The UA is not cosmetic. The API refuses generic library UAs with a
+  // 403, so this string is what makes the
   // SDK work at all — and the release job only ever compares the git tag to
   // package.json. Without this test, `npm publish` could ship 0.2.0 introducing
   // itself to the API as `@sistemo/sdk/0.1.0`, and nothing would notice.

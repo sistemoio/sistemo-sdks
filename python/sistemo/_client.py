@@ -87,8 +87,7 @@ def retry_delay(
     elif err is not None and err.status in (429, 503) and err.retry_after is not None:
         # Spread clients over up to half as long again as Retry-After: every
         # caller refused by the same limit is told the same number, and
-        # waiting exactly that long brings them all back in the same instant
-        # (audit Z5 — 3 of 20 parallel creates gave up that way).
+        # waiting exactly that long brings them all back in the same instant.
         spread = err.retry_after * (1 + 0.5 * rng())
         delay = min(max(delay, spread), _RETRY_AFTER_CAP)
     return delay
@@ -96,7 +95,7 @@ def retry_delay(
 DEFAULT_BASE_URL = "https://api.sistemo.io"
 
 # Sent on every request. A real User-Agent is required: the default urllib UA
-# (``Python-urllib/x.y``) is blocked by the production WAF (Cloudflare → 403).
+# (``Python-urllib/x.y``) is refused by the API (403).
 USER_AGENT = f"sistemo-python/{__version__}"
 
 # Transient HTTP statuses worth retrying (with care — see request()).
@@ -345,8 +344,8 @@ class Client:
 
         # ⚠ A 429 does not spend max_retries. It means "nothing was done, come
         # back after Retry-After", and a burst (10 creates at once against the
-        # 1/s machine bucket) needs more than two tries to drain: with three
-        # attempts a third of such creates raised (audit AG, T1 67%). While
+        # 1/s machine bucket) needs more than two tries to drain: three
+        # attempts are not enough. While
         # retries are on at all, 429s are waited out for up to rate_limit_wait
         # seconds, as close() already does.
         attempt = 0
