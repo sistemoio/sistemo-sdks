@@ -136,6 +136,27 @@ describe("files", () => {
     await f.remove("/a");
   });
 
+  // 0.3.3: a text read of bytes that are not UTF-8 threw the decoder's TypeError,
+  // which no `instanceof SistemoError` check catches.
+  it("a non-UTF-8 text read throws FileEncodingError, and bytes still read", async () => {
+    const raw = Buffer.from([0x66, 0xff, 0xfe, 0x6f]);
+    st.files.set("/bin", raw);
+    await assert.rejects(f.read("/bin"), (e) => {
+      assert.ok(e instanceof sdk.FileEncodingError, `got ${e?.constructor?.name}`);
+      assert.ok(e instanceof sdk.SistemoError);
+      assert.match(e.message, /\/bin.*not UTF-8/);
+      assert.ok(e.cause instanceof TypeError, "the decoder's error is kept as cause");
+      return true;
+    });
+    assert.deepEqual(Buffer.from(await f.read("/bin", { format: "bytes" })), raw);
+  });
+
+  // Counter-guard: valid UTF-8 (a BOM included) is still text, never this error.
+  it("valid UTF-8 text is not mistaken for an encoding error", async () => {
+    st.files.set("/ok", Buffer.from("\ufeffhé €", "utf8"));
+    assert.equal(await f.read("/ok"), "\ufeffhé €");
+  });
+
   it("reports corruption both ways", async () => {
     st.files.set("/a", Buffer.from("abc"));
     st.corrupt = true;

@@ -623,6 +623,53 @@ describe("Client", () => {
     assert.equal(sent("GET", "/v1/volumes"), 1);
   });
 
+  // 0.3.3: run(script, { timeout }) sent the object as timeout_sec and the API
+  // answered 400. Both forms work; a bad timeout never leaves the client.
+  const lastStart = () => state.log.filter((l) => l.method === "POST" && l.path.endsWith("/execs")).at(-1);
+
+  it("run takes { timeout, env, cwd } as its second argument", async () => {
+    const sb = await Sandbox.create({ client: fast() });
+    const r = await sb.run("echo hi", { timeout: 30, env: { A: "1" }, cwd: "/w" });
+    assert.equal(r.exitCode, 0);
+    const body = lastStart().body;
+    assert.equal(body.timeout_sec, 30);
+    assert.deepEqual(body.env, { A: "1" });
+    assert.equal(body.cwd, "/w");
+  });
+
+  it("run with an options object and no timeout uses 120 s", async () => {
+    const sb = await Sandbox.create({ client: fast() });
+    await sb.run("echo hi", { env: { A: "1" } });
+    assert.equal(lastStart().body.timeout_sec, 120);
+  });
+
+  // Counter-guard: the positional form is unchanged.
+  it("run(script, seconds, { env, cwd }) still works", async () => {
+    const sb = await Sandbox.create({ client: fast() });
+    await sb.run("echo hi", 45, { cwd: "/x" });
+    assert.equal(lastStart().body.timeout_sec, 45);
+    assert.equal(lastStart().body.cwd, "/x");
+  });
+
+  it("start takes { timeout, execId } as its second argument", async () => {
+    const sb = await Sandbox.create({ client: fast() });
+    const id = "11111111-2222-4333-8444-555555555555";
+    const job = await sb.start("echo hi", { timeout: 15, execId: id });
+    assert.equal(job.id ?? job.execId, id);
+    assert.equal(lastStart().body.timeout_sec, 15);
+    assert.equal(lastStart().body.exec_id, id);
+  });
+
+  it("a timeout that is not a whole number throws before anything is sent", async () => {
+    const sb = await Sandbox.create({ client: fast() });
+    const before = state.log.length;
+    for (const bad of [1.5, "30", NaN, { timeout: "30" }, { timeout: 2.5 }]) {
+      await assert.rejects(() => sb.run("echo hi", bad), InvalidArgumentError, `accepted ${JSON.stringify(bad)}`);
+    }
+    await assert.rejects(() => sb.start("echo hi", 0.5), InvalidArgumentError);
+    assert.equal(state.log.length, before, "a refused timeout reached the API");
+  });
+
   it("a 429 within the wait is still waited", async () => {
     // Counter-guard: a short Retry-After is not mistaken for a long one.
     state.failQueue = limited(1, "1");
