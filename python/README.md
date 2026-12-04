@@ -355,6 +355,10 @@ retried. `read` of text that is not UTF-8 raises instead of replacing bytes.
 
 ## Changelog
 
+### 0.3.4
+
+- No change to the SDK itself. Released alongside the JavaScript SDK 0.3.4 so both keep the same version.
+
 ### 0.3.3
 
 - Every call waits out a `429` after `Retry-After` for up to `rate_limit_wait`, also an exec start, `create_snapshot`, a create from a snapshot, `stop`, `secrets.bind` and file calls. A `429` means the API did nothing, so sending it again is always safe. Before, only creates, GETs, DELETEs and calls with an idempotency key waited, and the others raised `RateLimitError` at once under load.
