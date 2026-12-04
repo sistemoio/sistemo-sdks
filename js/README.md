@@ -363,6 +363,10 @@ replacing bytes. Read that file with `{ format: "bytes" }`.
 
 ## Changelog
 
+### 0.3.4
+
+- No change to the SDK itself. The package is now published from its release workflow with npm trusted publishing and provenance, so no long-lived npm token exists.
+
 ### 0.3.3
 
 - Every call waits out a `429` after `Retry-After` for up to `rateLimitWaitMs`, also an exec start, `createSnapshot`, a create from a snapshot, `stop`, `secrets.bind` and file calls. A `429` means the API did nothing, so sending it again is always safe. Before, only creates, GETs, DELETEs and calls with an idempotency key waited, and the others threw `RateLimitError` at once under load.

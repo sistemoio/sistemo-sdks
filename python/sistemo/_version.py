@@ -12,4 +12,4 @@ to the API as ``sistemo-python/0.1.0``. ``_client`` now derives the
 UA from here, and ``test_version_matches_pyproject`` pins the third.
 """
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"
