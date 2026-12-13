@@ -109,6 +109,26 @@ class InsufficientBalanceError(APIError):
     """
 
 
+class PublicPreviewRequiresPaymentError(APIError):
+    """403 `public_preview_requires_payment` — public preview links (no token
+    needed) are for paid accounts. Top up once, or create a private link.
+
+    Deliberately NOT an :class:`AuthError`: the key works, and a private link
+    with the same call succeeds.
+    """
+
+
+class PublicPreviewUnavailableError(APIError):
+    """403 `public_preview_unavailable` — public preview links are not offered
+    yet. Create a private link (the default). Not an :class:`AuthError` either.
+    """
+
+
+class PreviewLimitError(APIError):
+    """409 `preview_limit` — the sandbox has its most open preview links (20), or
+    links on its most ports (5). Revoke one with ``sb.previews.revoke(...)``."""
+
+
 class NotFoundError(APIError):
     """404 — the resource does not exist (or isn't yours)."""
 
@@ -277,6 +297,10 @@ def api_error(
     # 403 is two different things, told apart by `code` — never by the status.
     if status == 403 and code == "quota_exceeded":
         return QuotaExceededError(status, detail, code, body, **kw)
+    if status == 403 and code == "public_preview_requires_payment":
+        return PublicPreviewRequiresPaymentError(status, detail, code, body, **kw)
+    if status == 403 and code == "public_preview_unavailable":
+        return PublicPreviewUnavailableError(status, detail, code, body, **kw)
     if status == 402:
         return InsufficientBalanceError(status, detail, code, body, **kw)
     if status in (401, 403):
@@ -298,6 +322,8 @@ def api_error(
             return OutOfMemoryError(status, detail, code, body, **kw)
         if code == "machine_not_running":
             return MachineNotRunningError(status, detail, code, body, **kw)
+        if code == "preview_limit":
+            return PreviewLimitError(status, detail, code, body, **kw)
         # exec_id_in_use / conflict: a plain APIError — nothing started.
     if status == 501:
         return AsyncExecUnsupportedError(status, detail, code, body, **kw)

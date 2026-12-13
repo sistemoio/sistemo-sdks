@@ -353,7 +353,42 @@ A missing file raises an error that is also Python's own `FileNotFoundError`. A
 write appears complete or not at all, and is retried safely; `remove` is never
 retried. `read` of text that is not UTF-8 raises instead of replacing bytes.
 
+## Preview links
+
+`sb.preview(port)` gives a private, expiring HTTPS link to a port inside a
+**running** sandbox — to look at a web app an agent just built. Your app may
+listen on `localhost` or `0.0.0.0`.
+
+```python
+sb.run("cd /work/app && nohup npm run dev -- --port 3000 >/tmp/dev.log 2>&1 &")
+link = sb.preview(3000, expires_in=3600)   # 60 s to 24 h, default 1 h
+print(link.url)        # open in a new tab: https://3000-<id>.sistemo.run/#sp=<token>
+link.token             # programs: send it as the X-Sistemo-Preview-Token header to https://<link.host>/
+
+sb.previews.list()     # newest first; never a token
+sb.previews.revoke(link)
+sb.previews.revoke_all()
+```
+
+- The token is shown **once**, in the link `preview()` returns, and opens HTTP to
+  that one port — nothing else in the sandbox. In `url` it sits after `#`, which a
+  browser never sends to a server.
+- A link stops working when it expires, when you revoke it, and when the sandbox
+  stops. A restarted sandbox needs a new link.
+- A sandbox may have 20 open links, on at most 5 ports (`PreviewLimitError`).
+- ⚠ **Your app sees every visitor as `127.0.0.1`.** Turn off anything that trusts
+  localhost — a debug console, an admin page without a login — before you share a
+  link.
+- `public=True` needs no token. It is for paid accounts:
+  `PublicPreviewRequiresPaymentError` otherwise (not an `AuthError` — your key is
+  fine), `PublicPreviewUnavailableError` while public links are not offered.
+- Open a link in a tab, not an iframe.
+
 ## Changelog
+
+### 0.4.0
+
+- `sb.preview(port, expires_in=..., public=...)` returns a private, expiring HTTPS link to a port of a running sandbox; `sb.previews.list()`, `revoke()` and `revoke_all()` manage them. New errors: `PreviewLimitError`, `PublicPreviewRequiresPaymentError`, `PublicPreviewUnavailableError`. Preview links must be available on your account.
 
 ### 0.3.4
 

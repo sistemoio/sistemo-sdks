@@ -143,6 +143,24 @@ export class QuotaExceededError extends APIError {}
 export class InsufficientBalanceError extends APIError {}
 
 /** 404 — resource not found (or not yours). */
+/**
+ * 403 `public_preview_requires_payment` — public preview links (no token needed)
+ * are for paid accounts. Top up once, or create a private link.
+ *
+ * Deliberately NOT an {@link AuthError}: the key works, and a private link with
+ * the same call succeeds.
+ */
+export class PublicPreviewRequiresPaymentError extends APIError {}
+
+/** 403 `public_preview_unavailable` — public preview links are not offered yet. Not an {@link AuthError}. */
+export class PublicPreviewUnavailableError extends APIError {}
+
+/**
+ * 409 `preview_limit` — the sandbox has its most open preview links (20), or
+ * links on its most ports (5). Revoke one with `sb.previews.revoke(...)`.
+ */
+export class PreviewLimitError extends APIError {}
+
 export class NotFoundError extends APIError {}
 /** 429 — rate limited. */
 export class RateLimitError extends APIError {}
@@ -288,6 +306,12 @@ function apiError(
   if (fileError) return new fileError(status, detail, code, body, extra);
   // 403 is two different things, told apart by `code` — never by the status.
   if (status === 403 && code === "quota_exceeded") return new QuotaExceededError(status, detail, code, body, extra);
+  if (status === 403 && code === "public_preview_requires_payment") {
+    return new PublicPreviewRequiresPaymentError(status, detail, code, body, extra);
+  }
+  if (status === 403 && code === "public_preview_unavailable") {
+    return new PublicPreviewUnavailableError(status, detail, code, body, extra);
+  }
   if (status === 402) return new InsufficientBalanceError(status, detail, code, body, extra);
   if (status === 401 || status === 403) return new AuthError(status, detail, code, body, extra);
   if (status === 404) return new NotFoundError(status, detail, code, body, extra);
@@ -299,6 +323,7 @@ function apiError(
     if (code === "machine_disk_full") return new DiskFullError(status, detail, code, body, extra);
     if (code === "machine_out_of_memory") return new OutOfMemoryError(status, detail, code, body, extra);
     if (code === "machine_not_running") return new MachineNotRunningError(status, detail, code, body, extra);
+    if (code === "preview_limit") return new PreviewLimitError(status, detail, code, body, extra);
     // exec_id_in_use / conflict: a plain APIError — nothing started.
   }
   if (status === 501) return new AsyncExecUnsupportedError(status, detail, code, body, extra);
@@ -1669,6 +1694,111 @@ export class SandboxFiles {
  * Changes apply to the machine's next command. Secrets are created and
  * rotated in the dashboard.
  */
+/**
+ * A preview link: `https://<port>-<id>.sistemo.run`.
+ *
+ * `url` and `token` are set only on the link {@link Sandbox.preview} returned —
+ * the API shows a token once, and never in a list. Open `url` in a browser (a new
+ * tab; the token is in the `#fragment`, which is never sent to a server).
+ * Programs send `token` as the `X-Sistemo-Preview-Token` header to
+ * `https://<host>/`.
+ */
+export interface Preview {
+  id: string;
+  port: number;
+  host: string;
+  public: boolean;
+  /** `"active"`, `"expired"` or `"revoked"`. */
+  state: string;
+  expiresAt: string;
+  createdAt: string;
+  revokedAt: string | null;
+  /** `"user"`, `"machine_stopped"`, `"abuse"` or `"account"`. */
+  revokedReason: string | null;
+  requests: number;
+  bytes: number;
+  url?: string;
+  token?: string;
+  warning?: string;
+}
+
+export interface PreviewOptions {
+  /** Seconds until the link stops working: 60–86400, default 3600. */
+  expiresIn?: number;
+  /** No token needed. Paid accounts only ({@link PublicPreviewRequiresPaymentError} otherwise). */
+  public?: boolean;
+}
+
+export type PreviewPage = Preview[] & { nextCursor: string | null };
+
+interface PreviewRecord {
+  id: string;
+  port: number;
+  host: string;
+  public: boolean;
+  state: string;
+  expires_at: string;
+  created_at: string;
+  revoked_at: string | null;
+  revoked_reason: string | null;
+  requests?: number;
+  bytes?: number;
+  url?: string;
+  token?: string;
+  warning?: string;
+}
+
+function toPreview(r: PreviewRecord): Preview {
+  const p: Preview = {
+    id: r.id, port: r.port, host: r.host, public: !!r.public, state: r.state,
+    expiresAt: r.expires_at, createdAt: r.created_at, revokedAt: r.revoked_at ?? null,
+    revokedReason: r.revoked_reason ?? null, requests: r.requests ?? 0, bytes: r.bytes ?? 0,
+  };
+  if (r.warning) p.warning = r.warning;
+  // ⚠ Non-enumerable: console.log and JSON.stringify of a link must not print the
+  // token or the URL that carries it — they end up in logs.
+  if (r.url) Object.defineProperty(p, "url", { value: r.url, enumerable: false });
+  if (r.token) Object.defineProperty(p, "token", { value: r.token, enumerable: false });
+  return p;
+}
+
+function checkPort(port: unknown): number {
+  if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new InvalidArgumentError(`port must be an integer from 1 to 65535 (got ${JSON.stringify(port)})`);
+  }
+  return port;
+}
+
+/** The preview links of one sandbox. Every link is revoked when it stops. */
+export class SandboxPreviews {
+  /** @internal */
+  constructor(private readonly client: Client, private readonly id: () => string) {}
+
+  /** The machine's links, newest first — active, expired and revoked. Never a token. */
+  async list(opts: { limit?: number; cursor?: string } = {}): Promise<PreviewPage> {
+    const q: string[] = [];
+    if (opts.limit !== undefined) q.push(`limit=${Math.trunc(opts.limit)}`);
+    if (opts.cursor) q.push(`cursor=${encodeURIComponent(opts.cursor)}`);
+    const rec = await this.client.request<{ previews?: PreviewRecord[]; next_cursor?: string | null }>(
+      "GET", `/v1/machines/${seg(this.id())}/previews${q.length ? "?" + q.join("&") : ""}`,
+    );
+    const page = (rec?.previews ?? []).map(toPreview) as PreviewPage;
+    page.nextCursor = rec?.next_cursor ?? null;
+    return page;
+  }
+
+  /** Revoke one link (an id or a {@link Preview}). It stops working within seconds, open connections included. */
+  async revoke(link: string | Preview): Promise<void> {
+    const id = typeof link === "string" ? link : link.id;
+    await this.client.request("DELETE", `/v1/machines/${seg(this.id())}/previews/${seg(id)}`);
+  }
+
+  /** Revoke every link of this sandbox. */
+  async revokeAll(): Promise<void> {
+    await this.client.request("DELETE", `/v1/machines/${seg(this.id())}/previews`);
+  }
+}
+
 export class SandboxSecrets {
   /** @internal */
   _names: string[] = [];
@@ -1740,6 +1870,8 @@ export class Sandbox {
   readonly secrets: SandboxSecrets;
   /** Read and write files in this sandbox while it runs. */
   readonly files: SandboxFiles;
+  /** The preview links of this sandbox. */
+  readonly previews: SandboxPreviews;
   private readonly client: Client;
 
   private constructor(client: Client, id: string, state: string, rootVolumeId = "") {
@@ -1748,6 +1880,7 @@ export class Sandbox {
     this.state = state;
     this.rootVolumeId = rootVolumeId;
     this.files = new SandboxFiles(client, () => this.id, (script, timeout) => this.run(script, timeout));
+    this.previews = new SandboxPreviews(client, () => this.id);
     this.secrets = new SandboxSecrets(async (bind, unbind) => {
       this.applyMachine(
         await this.client.request<MachineRecord>("POST", `/v1/machines/${seg(this.id)}/secrets`, { bind, unbind }),
@@ -1837,6 +1970,32 @@ export class Sandbox {
    * seconds — the API can 404 while still accepting the POST). If the machine
    * stops while waiting, this returns `lost: true` rather than throwing 409.
    */
+  /**
+   * A private, expiring HTTPS link to `port` inside this running sandbox.
+   *
+   * Your app may listen on `localhost` or `0.0.0.0`. Open `link.url` in a browser
+   * (a new tab, not an iframe); programs send `link.token` as the
+   * `X-Sistemo-Preview-Token` header to `https://${link.host}/`. The token is
+   * shown once. The link is revoked when the sandbox stops.
+   *
+   * ⚠ Your app sees every visitor as `127.0.0.1`: turn off anything that trusts
+   * localhost (a debug console, an admin page without a login) before sharing.
+   */
+  async preview(port: number, opts: PreviewOptions = {}): Promise<Preview> {
+    checkPort(port);
+    const expiresIn = opts.expiresIn ?? 3600;
+    if (typeof expiresIn !== "number" || !Number.isInteger(expiresIn) || expiresIn < 60 || expiresIn > 86400) {
+      throw new InvalidArgumentError(`expiresIn must be 60 to 86400 seconds (got ${JSON.stringify(opts.expiresIn)})`);
+    }
+    // ⚠ Never retried: a create is not idempotent, and a retried one would make
+    // a second link whose token nobody ever saw.
+    const rec = await this.client.request<PreviewRecord>(
+      "POST", `/v1/machines/${seg(this.id)}/previews`,
+      { port, expires_in: expiresIn, public: !!opts.public }, { maxRetries: 0 },
+    );
+    return toPreview(rec);
+  }
+
   async run(
     script: string,
     timeoutSec: number | RunOptions = 120,
@@ -2300,6 +2459,7 @@ for (const [name, cls] of Object.entries({
   InsufficientBalanceError, NotFoundError, RateLimitError, GoneError,
   AsyncExecUnsupportedError, ExecStartUnconfirmed, TooManyExecsError,
   ProcessLimitError, DiskFullError, OutOfMemoryError, MachineNotRunningError,
+  PublicPreviewRequiresPaymentError, PublicPreviewUnavailableError, PreviewLimitError,
   MachineTimeout, JobTimeout,
   FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, FileTooLargeError,
   PreconditionFailedError, FileIntegrityError, FileEncodingError, FileChangedError, TransferError, TransferCancelled,
