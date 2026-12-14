@@ -382,13 +382,16 @@ sb.previews.revoke_all()
 - `public=True` needs no token. It is for paid accounts:
   `PublicPreviewRequiresPaymentError` otherwise (not an `AuthError` — your key is
   fine), `PublicPreviewUnavailableError` while public links are not offered.
+- `allow_cidrs` limits who may open a link: up to 20 CIDRs or single addresses, IPv4
+  or IPv6 (`sb.preview(3000, allow_cidrs=["203.0.113.0/24"])`). A visitor from anywhere else is
+  refused (403) even with the token.
 - Open a link in a tab, not an iframe.
 
 ## Changelog
 
 ### 0.4.0
 
-- `sb.preview(port, expires_in=..., public=...)` returns a private, expiring HTTPS link to a port of a running sandbox; `sb.previews.list()`, `revoke()` and `revoke_all()` manage them. New errors: `PreviewLimitError`, `PublicPreviewRequiresPaymentError`, `PublicPreviewUnavailableError`. Preview links must be available on your account.
+- `sb.preview(port, expires_in=..., public=..., allow_cidrs=...)` returns a private, expiring HTTPS link to a port of a running sandbox; `sb.previews.list()`, `revoke()` and `revoke_all()` manage them. New errors: `PreviewLimitError`, `PublicPreviewRequiresPaymentError`, `PublicPreviewUnavailableError`. Preview links must be available on your account.
 
 ### 0.3.4
 

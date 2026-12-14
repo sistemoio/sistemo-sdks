@@ -1717,6 +1717,8 @@ export interface Preview {
   revokedReason: string | null;
   requests: number;
   bytes: number;
+  /** Visitor addresses allowed, as networks. Empty: any address. */
+  allowCidrs: string[];
   url?: string;
   token?: string;
   warning?: string;
@@ -1727,6 +1729,12 @@ export interface PreviewOptions {
   expiresIn?: number;
   /** No token needed. Paid accounts only ({@link PublicPreviewRequiresPaymentError} otherwise). */
   public?: boolean;
+  /**
+   * Only visitors from these addresses get through: up to 20 CIDRs or single
+   * addresses, IPv4 or IPv6 (`["203.0.113.0/24", "2001:db8::/48"]`). Anyone
+   * else is refused (403) even with the token.
+   */
+  allowCidrs?: string[];
 }
 
 export type PreviewPage = Preview[] & { nextCursor: string | null };
@@ -1743,6 +1751,7 @@ interface PreviewRecord {
   revoked_reason: string | null;
   requests?: number;
   bytes?: number;
+  allow_cidrs?: string[];
   url?: string;
   token?: string;
   warning?: string;
@@ -1753,6 +1762,7 @@ function toPreview(r: PreviewRecord): Preview {
     id: r.id, port: r.port, host: r.host, public: !!r.public, state: r.state,
     expiresAt: r.expires_at, createdAt: r.created_at, revokedAt: r.revoked_at ?? null,
     revokedReason: r.revoked_reason ?? null, requests: r.requests ?? 0, bytes: r.bytes ?? 0,
+    allowCidrs: [...(r.allow_cidrs ?? [])],
   };
   if (r.warning) p.warning = r.warning;
   // ⚠ Non-enumerable: console.log and JSON.stringify of a link must not print the
@@ -1987,11 +1997,22 @@ export class Sandbox {
     if (typeof expiresIn !== "number" || !Number.isInteger(expiresIn) || expiresIn < 60 || expiresIn > 86400) {
       throw new InvalidArgumentError(`expiresIn must be 60 to 86400 seconds (got ${JSON.stringify(opts.expiresIn)})`);
     }
+    const body: Record<string, unknown> = { port, expires_in: expiresIn, public: !!opts.public };
+    if (opts.allowCidrs !== undefined) {
+      // ⚠ A bare string would be "iterable" in spirit only: refuse it, never split it.
+      if (!Array.isArray(opts.allowCidrs) || !opts.allowCidrs.every((c) => typeof c === "string" && c.trim() !== "")) {
+        throw new InvalidArgumentError(`allowCidrs must be an array of CIDRs or addresses (got ${JSON.stringify(opts.allowCidrs)})`);
+      }
+      if (opts.allowCidrs.length > 20) {
+        throw new InvalidArgumentError(`allowCidrs may hold at most 20 entries (got ${opts.allowCidrs.length})`);
+      }
+      // Sent only when given: the body without it is exactly the 0.4.0 one.
+      if (opts.allowCidrs.length > 0) body.allow_cidrs = [...opts.allowCidrs];
+    }
     // ⚠ Never retried: a create is not idempotent, and a retried one would make
     // a second link whose token nobody ever saw.
     const rec = await this.client.request<PreviewRecord>(
-      "POST", `/v1/machines/${seg(this.id)}/previews`,
-      { port, expires_in: expiresIn, public: !!opts.public }, { maxRetries: 0 },
+      "POST", `/v1/machines/${seg(this.id)}/previews`, body, { maxRetries: 0 },
     );
     return toPreview(rec);
   }

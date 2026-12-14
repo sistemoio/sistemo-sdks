@@ -228,7 +228,14 @@ class Sandbox:
         self._apply_machine(rec)
         return self
 
-    def preview(self, port: int, *, expires_in: int = 3600, public: bool = False) -> Preview:
+    def preview(
+        self,
+        port: int,
+        *,
+        expires_in: int = 3600,
+        public: bool = False,
+        allow_cidrs: "list[str] | None" = None,
+    ) -> Preview:
         """A private, expiring HTTPS link to ``port`` inside this running sandbox.
 
         Your app may listen on ``localhost`` or ``0.0.0.0``. Open ``link.url`` in a
@@ -244,8 +251,12 @@ class Sandbox:
 
         ``public=True`` needs no token; it is for paid accounts
         (:class:`~sistemo.errors.PublicPreviewRequiresPaymentError` otherwise).
+
+        ``allow_cidrs`` limits who may open the link: up to 20 CIDRs or single
+        addresses, IPv4 or IPv6 (``["203.0.113.0/24", "2001:db8::/48"]``). A
+        visitor from anywhere else is refused (403) even with the token.
         """
-        return create_preview(self, port, expires_in=expires_in, public=public)
+        return create_preview(self, port, expires_in=expires_in, public=public, allow_cidrs=allow_cidrs)
 
     def run(
         self,

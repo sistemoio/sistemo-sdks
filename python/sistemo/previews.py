@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Union
 
 from ._client import Page, _seg
 from .errors import InvalidArgumentError
@@ -50,6 +50,8 @@ class Preview:
     url: Optional[str] = None
     token: Optional[str] = None
     warning: Optional[str] = None
+    # Visitor addresses allowed, as networks; empty = any address.
+    allow_cidrs: tuple = ()
 
     @classmethod
     def _from(cls, d: dict) -> "Preview":
@@ -68,6 +70,7 @@ class Preview:
             url=d.get("url"),
             token=d.get("token"),
             warning=d.get("warning"),
+            allow_cidrs=tuple(str(c) for c in (d.get("allow_cidrs") or ())),
         )
 
     def __repr__(self) -> str:
@@ -81,17 +84,44 @@ def _check_port(port: Any) -> int:
     return port
 
 
-def create_preview(sb: "Sandbox", port: int, *, expires_in: int = 3600, public: bool = False) -> Preview:
+def _check_cidrs(allow_cidrs: Optional[Iterable[str]]) -> List[str]:
+    if allow_cidrs is None:
+        return []
+    # ⚠ A bare string is iterable too: "10.0.0.0/8" would become ten one-character
+    # entries. Refuse it rather than guess.
+    if isinstance(allow_cidrs, (str, bytes)):
+        raise InvalidArgumentError("allow_cidrs must be a list of CIDRs or addresses, not a single string")
+    out = list(allow_cidrs)
+    if not all(isinstance(c, str) and c.strip() for c in out):
+        raise InvalidArgumentError(f"allow_cidrs entries must be non-empty strings, got {out!r}")
+    if len(out) > 20:
+        raise InvalidArgumentError(f"allow_cidrs may hold at most 20 entries, got {len(out)}")
+    return out
+
+
+def create_preview(
+    sb: "Sandbox",
+    port: int,
+    *,
+    expires_in: int = 3600,
+    public: bool = False,
+    allow_cidrs: Optional[Iterable[str]] = None,
+) -> Preview:
     _check_port(port)
     if isinstance(expires_in, bool) or not isinstance(expires_in, int) or not 60 <= expires_in <= 86400:
         raise InvalidArgumentError(f"expires_in must be 60 to 86400 seconds, got {expires_in!r}")
+    cidrs = _check_cidrs(allow_cidrs)
+    body: dict = {"port": port, "expires_in": expires_in, "public": bool(public)}
+    # Sent only when given: the body without it is exactly the 0.4.0 one.
+    if cidrs:
+        body["allow_cidrs"] = cidrs
     # ⚠ No automatic retry: a create is not idempotent on the server, and a
     # retried one would make a second link (counting against the 20 a machine may
     # have) whose token nobody ever saw.
     rec = sb._client.request(
         "POST",
         f"/v1/machines/{_seg(sb.id)}/previews",
-        {"port": port, "expires_in": expires_in, "public": bool(public)},
+        body,
         max_retries=0,
     )
     return Preview._from(rec)

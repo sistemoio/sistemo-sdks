@@ -32,7 +32,8 @@ const server = http.createServer((req, res) => {
     if (req.url.startsWith("/v1/machines/m1/previews")) {
       if (req.method === "POST") {
         st.creates++;
-        return st.answer ? send(st.answer[0], st.answer[1]) : send(201, link());
+        if (st.answer) return send(st.answer[0], st.answer[1]);
+        return send(201, { ...link(), ...(body.allow_cidrs ? { allow_cidrs: body.allow_cidrs } : {}) });
       }
       if (req.method === "GET") return send(200, { previews: [link(false)], next_cursor: "c2" });
       if (req.method === "DELETE") return send(204);
@@ -115,6 +116,20 @@ describe("previews", () => {
       await assert.rejects(sb.preview(3000, { expiresIn: bad }), sdk.InvalidArgumentError);
     }
     assert.ok(!st.calls.some((c) => c[0] === "POST"));
+  });
+
+  it("sends allowCidrs only when given, and checks it first", async () => {
+    let p = await sb.preview(3000, { allowCidrs: ["203.0.113.0/24", "2001:db8::1"] });
+    assert.deepEqual(st.calls.at(-1)[2].allow_cidrs, ["203.0.113.0/24", "2001:db8::1"]);
+    assert.deepEqual(p.allowCidrs, ["203.0.113.0/24", "2001:db8::1"]);
+    p = await sb.preview(3000, { allowCidrs: [] });
+    assert.equal("allow_cidrs" in st.calls.at(-1)[2], false);
+    assert.deepEqual(p.allowCidrs, []);
+    const n = st.calls.length;
+    for (const bad of ["203.0.113.0/24", [""], [null], ["10.0.0.0/8", 7], Array.from({ length: 21 }, (_, i) => `10.0.0.${i}`)]) {
+      await assert.rejects(sb.preview(3000, { allowCidrs: bad }), sdk.InvalidArgumentError, JSON.stringify(bad));
+    }
+    assert.equal(st.calls.length, n);
   });
 
   it("has no getHost: a bare host name opens nothing without the token", () => {

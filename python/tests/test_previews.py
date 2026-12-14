@@ -68,7 +68,10 @@ class H(BaseHTTPRequestHandler):
             if ST.answer:
                 status, err = ST.answer
                 return self.out(status, err)
-            return self.out(201, link())
+            d = link()
+            if "allow_cidrs" in body:
+                d["allow_cidrs"] = body["allow_cidrs"]
+            return self.out(201, d)
         if self.path.startswith("/v1/machines/m1/previews") and self.command == "GET":
             return self.out(200, {"previews": [link(token=False)], "next_cursor": "c2"})
         if self.path.startswith("/v1/machines/m1/previews") and self.command == "DELETE":
@@ -163,6 +166,22 @@ class PreviewTest(unittest.TestCase):
             with self.assertRaises(InvalidArgumentError):
                 self.sb.preview(3000, expires_in=bad)
         self.assertFalse(any(c[0] == "POST" for c in ST.calls))
+
+    def test_allow_cidrs(self):
+        p = self.sb.preview(3000, allow_cidrs=["203.0.113.0/24", "2001:db8::1"])
+        self.assertEqual(ST.calls[-1][2]["allow_cidrs"], ["203.0.113.0/24", "2001:db8::1"])
+        self.assertEqual(p.allow_cidrs, ("203.0.113.0/24", "2001:db8::1"))
+        # Absent or empty: not sent (the 0.4.0 body), and no list on the link.
+        p = self.sb.preview(3000, allow_cidrs=[])
+        self.assertNotIn("allow_cidrs", ST.calls[-1][2])
+        self.assertEqual(p.allow_cidrs, ())
+        n = len(ST.calls)
+        for bad in ("203.0.113.0/24", [""], [None], ["10.0.0.0/8", 7], [f"10.0.0.{i}" for i in range(21)]):
+            with self.assertRaises(InvalidArgumentError, msg=repr(bad)):
+                self.sb.preview(3000, allow_cidrs=bad)
+        self.assertEqual(len(ST.calls), n, "a refused list must not reach the API")
+        self.sb.preview(3000, allow_cidrs=(f"10.0.0.{i}" for i in range(20)))  # any iterable of 20
+        self.assertEqual(len(ST.calls[-1][2]["allow_cidrs"]), 20)
 
     def test_no_get_host(self):
         # Deliberately no get_host(): a bare host name opens nothing without the
