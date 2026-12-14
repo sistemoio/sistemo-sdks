@@ -39,6 +39,9 @@ from .errors import (
     GoneError,
     InsufficientBalanceError,
     MachineNotRunningError,
+    PreviewLimitError,
+    PublicPreviewRequiresPaymentError,
+    PublicPreviewUnavailableError,
     MachineTimeout,
     NotFoundError,
     OutOfMemoryError,
@@ -56,6 +59,7 @@ from .errors import (
 )
 from .files import BatchResult, FileInfo, Files
 from .jobs import Job, JobTimeout
+from .previews import Preview, Previews
 from .sandbox import ExecResult, Sandbox
 
 __all__ = [
@@ -88,6 +92,11 @@ __all__ = [
     "OutOfMemoryError",
     "MachineNotRunningError",
     "MachineTimeout",
+    "Preview",
+    "Previews",
+    "PreviewLimitError",
+    "PublicPreviewRequiresPaymentError",
+    "PublicPreviewUnavailableError",
     "NotFoundError",
     "GoneError",
     "AsyncExecUnsupportedError",

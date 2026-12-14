@@ -361,7 +361,45 @@ all, and is retried safely; `remove` is never retried. `read` of text that is no
 UTF-8 throws `FileEncodingError` (the decoder error is `cause`) instead of
 replacing bytes. Read that file with `{ format: "bytes" }`.
 
+## Preview links
+
+`sb.preview(port)` gives a private, expiring HTTPS link to a port inside a
+**running** sandbox — to look at a web app an agent just built. Your app may
+listen on `localhost` or `0.0.0.0`.
+
+```ts
+await sb.run("cd /work/app && nohup npm run dev -- --port 3000 >/tmp/dev.log 2>&1 &");
+const link = await sb.preview(3000, { expiresIn: 3600 }); // 60 s to 24 h, default 1 h
+console.log(link.url); // open in a new tab: https://3000-<id>.sistemo.run/#sp=<token>
+link.token;            // programs: send it as the X-Sistemo-Preview-Token header to https://<link.host>/
+
+await sb.previews.list();   // newest first; never a token
+await sb.previews.revoke(link);
+await sb.previews.revokeAll();
+```
+
+- The token is shown **once**, in the link `preview()` returns (and is not printed by `console.log` or `JSON.stringify`), and opens HTTP to
+  that one port — nothing else in the sandbox. In `url` it sits after `#`, which a
+  browser never sends to a server.
+- A link stops working when it expires, when you revoke it, and when the sandbox
+  stops. A restarted sandbox needs a new link.
+- A sandbox may have 20 open links, on at most 5 ports (`PreviewLimitError`).
+- ⚠ **Your app sees every visitor as `127.0.0.1`.** Turn off anything that trusts
+  localhost — a debug console, an admin page without a login — before you share a
+  link.
+- `{ public: true }` needs no token. It is for paid accounts:
+  `PublicPreviewRequiresPaymentError` otherwise (not an `AuthError` — your key is
+  fine), `PublicPreviewUnavailableError` while public links are not offered.
+- `allowCidrs` limits who may open a link: up to 20 CIDRs or single addresses, IPv4
+  or IPv6 (`sb.preview(3000, { allowCidrs: ["203.0.113.0/24"] })`). A visitor from anywhere else is
+  refused (403) even with the token.
+- Open a link in a tab, not an iframe.
+
 ## Changelog
+
+### 0.4.0
+
+- `sb.preview(port, { expiresIn, public, allowCidrs })` returns a private, expiring HTTPS link to a port of a running sandbox; `sb.previews.list()`, `revoke()` and `revokeAll()` manage them. New errors: `PreviewLimitError`, `PublicPreviewRequiresPaymentError`, `PublicPreviewUnavailableError`. Preview links must be available on your account.
 
 ### 0.3.4
 

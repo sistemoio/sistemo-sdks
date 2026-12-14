@@ -19,6 +19,7 @@ from .errors import (
     _InvalidArgumentTypeError,
 )
 from .files import Files
+from .previews import Preview, Previews, create_preview
 from .jobs import Job
 
 # After a POST /execs whose ACK was lost, GET of the minted id retries 404 for
@@ -183,6 +184,7 @@ class Sandbox:
         self.allow: list[str] = []
         self.secrets = _Secrets(self)
         self.files = Files(self)
+        self.previews = Previews(self)
         self._apply_machine(machine)
 
     @classmethod
@@ -222,8 +224,39 @@ class Sandbox:
         self.allow = []
         self.secrets = _Secrets(self)
         self.files = Files(self)
+        self.previews = Previews(self)
         self._apply_machine(rec)
         return self
+
+    def preview(
+        self,
+        port: int,
+        *,
+        expires_in: int = 3600,
+        public: bool = False,
+        allow_cidrs: "list[str] | None" = None,
+    ) -> Preview:
+        """A private, expiring HTTPS link to ``port`` inside this running sandbox.
+
+        Your app may listen on ``localhost`` or ``0.0.0.0``. Open ``link.url`` in a
+        browser (a new tab, not an iframe); programs send ``link.token`` as the
+        ``X-Sistemo-Preview-Token`` header to ``https://{link.host}/``. The token
+        is shown once. ``expires_in`` is 60 to 86400 seconds (default an hour).
+        The link is revoked when the sandbox stops; a restarted sandbox needs a
+        new one.
+
+        ⚠ Your app sees every visitor as ``127.0.0.1``: turn off anything that
+        trusts localhost (a debug console, an admin page without a login) before
+        sharing a link.
+
+        ``public=True`` needs no token; it is for paid accounts
+        (:class:`~sistemo.errors.PublicPreviewRequiresPaymentError` otherwise).
+
+        ``allow_cidrs`` limits who may open the link: up to 20 CIDRs or single
+        addresses, IPv4 or IPv6 (``["203.0.113.0/24", "2001:db8::/48"]``). A
+        visitor from anywhere else is refused (403) even with the token.
+        """
+        return create_preview(self, port, expires_in=expires_in, public=public, allow_cidrs=allow_cidrs)
 
     def run(
         self,
