@@ -1951,11 +1951,37 @@ interface PlannedBlock {
   id: string;
   name: string;
   toolset: boolean;
-  kind: "" | "act" | "shot" | "error";
+  kind: "" | "act" | "shot" | "error" | "sleep";
   actions: DesktopAction[];
   region: number[] | null;
   message?: string;
+  seconds?: number;
 }
+
+const MAX_ACTIONS = 50; // per call (the API's limit)
+const MAX_TEXT_BYTES = 10000; // per type action
+const MAX_WAIT_MS = 10000; // per wait or hold_key
+
+/** Split text into pieces of at most MAX_TEXT_BYTES UTF-8 bytes, never inside a character. */
+function textChunks(text: string): string[] {
+  const enc = new TextEncoder();
+  const out: string[] = [];
+  let cur = "";
+  let size = 0;
+  for (const ch of text) {
+    const n = enc.encode(ch).length;
+    if (size + n > MAX_TEXT_BYTES) {
+      out.push(cur);
+      cur = "";
+      size = 0;
+    }
+    cur += ch;
+    size += n;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
 
 const NOT_EXECUTED = "Not executed: an earlier computer action in this turn failed.";
 
@@ -1972,6 +1998,9 @@ const NOT_EXECUTED = "Not executed: an earlier computer action in this turn fail
  * ```
  */
 export class SandboxDesktop {
+  /** @internal How `anthropic()` waits out a `wait` call; tests replace it. */
+  static sleep: (ms: number) => Promise<void> = (ms) => sleep(ms);
+
   /** @internal */
   constructor(
     private readonly client: Client,
@@ -2111,6 +2140,11 @@ export class SandboxDesktop {
     let failed = false;
 
     const flush = async (shot: PlannedBlock | null) => {
+      if (!actions.length && !shot && pending.every((b) => b.name !== "cursor_position")) {
+        for (const b of pending) answers.set(b.id, toolResult(b, { text: "OK" })); // e.g. an empty `type`
+        pending = [];
+        return;
+      }
       const r = await this.act(actions, shot ? { screenshot: "png", region: shot.region ?? undefined } : {});
       let done = 0;
       for (const b of pending) {
@@ -2131,11 +2165,26 @@ export class SandboxDesktop {
     for (const b of blocks) {
       if (failed) break;
       if (b.kind === "error") {
-        answers.set(b.id, toolResult(b, { error: b.message ?? "unsupported" }));
-        failed = true;
+        if (pending.length) await flush(null); // the blocks before it still run
+        if (!failed) {
+          answers.set(b.id, toolResult(b, { error: b.message ?? "unsupported" }));
+          failed = true;
+        }
       } else if (b.kind === "shot") {
         await flush(b);
+      } else if (b.kind === "sleep") {
+        // Waiting needs nothing from the screen: run what came before, then wait
+        // here, so a long wait never counts against a call.
+        if (pending.length) await flush(null);
+        if (!failed) {
+          await SandboxDesktop.sleep((b.seconds ?? 1) * 1000);
+          answers.set(b.id, toolResult(b, { text: "OK" }));
+        }
       } else {
+        if (pending.length && actions.length + b.actions.length > MAX_ACTIONS) {
+          await flush(null);
+          if (failed) break;
+        }
         pending.push(b);
         actions.push(...b.actions);
       }
@@ -2230,15 +2279,27 @@ function planBlock(raw: unknown): PlannedBlock {
     if (dy) a.dy = dy * n;
     out.actions = [a];
   } else if (name === "type") {
-    out.actions = [{ type: "type", text: String(inp.text ?? "") }];
+    out.actions = textChunks(String(inp.text ?? "")).map((text) => ({ type: "type", text }) as DesktopAction);
+    if (out.actions.length > MAX_ACTIONS) {
+      out.kind = "error";
+      out.actions = [];
+      out.message = `text over ${MAX_ACTIONS * MAX_TEXT_BYTES} bytes is too long to type at once`;
+    }
   } else if (name === "key") {
     const a: DesktopAction = { type: "key", keys: xKeys(String(inp.text ?? "")) };
     if (inp.repeat) a.repeat = Math.trunc(Number(inp.repeat));
     out.actions = [a];
   } else if (name === "hold_key") {
-    out.actions = [{ type: "hold_key", keys: xKeys(String(inp.text ?? "")), duration_ms: ms(inp.duration) }];
+    const d = Math.max(1, ms(inp.duration));
+    if (d > MAX_WAIT_MS) {
+      out.kind = "error";
+      out.message = `hold_key is limited to ${MAX_WAIT_MS / 1000} seconds on this desktop`;
+    } else {
+      out.actions = [{ type: "hold_key", keys: xKeys(String(inp.text ?? "")), duration_ms: d }];
+    }
   } else if (name === "wait") {
-    out.actions = [{ type: "wait", duration_ms: ms(inp.duration) }];
+    out.kind = "sleep";
+    out.seconds = Math.min(300, Math.max(0, Number(inp.duration ?? 1) || 0));
   } else if (name === "cursor_position") {
     out.actions = [];
   } else {

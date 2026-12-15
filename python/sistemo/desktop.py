@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import shlex
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence
 
@@ -246,6 +247,11 @@ class Desktop:
 
         def flush(shot_block: Optional[dict]) -> None:
             nonlocal failed, pending, actions
+            if not actions and not shot_block and all(b["name"] != "cursor_position" for b in pending):
+                for b in pending:  # nothing to send: e.g. an empty `type`
+                    answers[b["id"]] = _tool_result(b, text="OK")
+                pending = []
+                return
             region = shot_block["region"] if shot_block else None
             r = self.act(actions, screenshot="png" if shot_block else None, region=region)
             done = 0
@@ -265,11 +271,26 @@ class Desktop:
             if failed:
                 break
             if b["kind"] == "error":
-                answers[b["id"]] = _tool_result(b, error=b["message"])
-                failed = True
+                if pending:  # the blocks before it still run
+                    flush(None)
+                if not failed:
+                    answers[b["id"]] = _tool_result(b, error=b["message"])
+                    failed = True
             elif b["kind"] == "shot":
                 flush(b)
+            elif b["kind"] == "sleep":
+                # Waiting needs nothing from the screen: run what came before,
+                # then wait here, so a long wait never counts against a call.
+                if pending:
+                    flush(None)
+                if not failed:
+                    time.sleep(b["seconds"])
+                    answers[b["id"]] = _tool_result(b, text="OK")
             else:
+                if pending and len(actions) + len(b["actions"]) > _MAX_ACTIONS:
+                    flush(None)
+                    if failed:
+                        break
                 pending.append(b)
                 actions.extend(b["actions"])
         if pending and not failed:
@@ -313,6 +334,26 @@ def _as_dict(o: Any) -> dict:
 
 def _xy(c: Any) -> dict:
     return {"x": int(c[0]), "y": int(c[1])} if c else {}
+
+
+_MAX_ACTIONS = 50       # per call (the API's limit)
+_MAX_TEXT_BYTES = 10000  # per type action
+_MAX_WAIT_MS = 10000     # per wait or hold_key
+
+
+def _chunks(text: str) -> List[str]:
+    """Split text into pieces of at most _MAX_TEXT_BYTES UTF-8 bytes, never inside a character."""
+    out, cur, size = [], [], 0
+    for ch in text:
+        n = len(ch.encode("utf-8"))
+        if size + n > _MAX_TEXT_BYTES:
+            out.append("".join(cur))
+            cur, size = [], 0
+        cur.append(ch)
+        size += n
+    if cur:
+        out.append("".join(cur))
+    return out
 
 
 _SCROLL = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
@@ -361,17 +402,23 @@ def _block(raw: Any) -> dict:
             a["dy"] = dy * n
         out["actions"] = [a]
     elif name == "type":
-        out["actions"] = [{"type": "type", "text": str(inp.get("text") or "")}]
+        out["actions"] = [{"type": "type", "text": t} for t in _chunks(str(inp.get("text") or ""))]
+        if len(out["actions"]) > _MAX_ACTIONS:
+            out["kind"], out["actions"] = "error", []
+            out["message"] = f"text over {_MAX_ACTIONS * _MAX_TEXT_BYTES} bytes is too long to type at once"
     elif name == "key":
         a = {"type": "key", "keys": _keys(str(inp.get("text") or ""))}
         if inp.get("repeat"):
             a["repeat"] = int(inp["repeat"])
         out["actions"] = [a]
     elif name == "hold_key":
-        out["actions"] = [{"type": "hold_key", "keys": _keys(str(inp.get("text") or "")),
-                           "duration_ms": int(float(inp.get("duration") or 1) * 1000)}]
+        ms = max(1, int(float(inp.get("duration") or 1) * 1000))
+        if ms > _MAX_WAIT_MS:
+            out["kind"], out["message"] = "error", f"hold_key is limited to {_MAX_WAIT_MS // 1000} seconds on this desktop"
+        else:
+            out["actions"] = [{"type": "hold_key", "keys": _keys(str(inp.get("text") or "")), "duration_ms": ms}]
     elif name == "wait":
-        out["actions"] = [{"type": "wait", "duration_ms": int(float(inp.get("duration") or 1) * 1000)}]
+        out["kind"], out["seconds"] = "sleep", min(300.0, max(0.0, float(inp.get("duration") or 1)))
     elif name == "cursor_position":
         out["actions"] = []
     else:

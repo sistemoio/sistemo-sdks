@@ -207,6 +207,27 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(desktop_calls()[-1][2]["actions"],
                          [{"type": "click", "button": "left", "count": 1, "x": 1, "y": 2}])
 
+    def test_anthropic_keeps_each_call_within_the_limits(self):
+        import sistemo.desktop as d
+        slept = []
+        real = d.time.sleep
+        d.time.sleep = slept.append
+        self.addCleanup(setattr, d.time, "sleep", real)
+        cu = lambda i, name, **inp: {"type": "tool_use", "id": i, "name": name, "toolset_name": "computer", "input": inp}
+        out = self.sb.desktop.anthropic(
+            [cu("w0", "type", text="é" * 6000)]                       # 12,000 bytes: two type actions
+            + [cu(f"m{i}", "mouse_move", coordinate=[i, i]) for i in range(49)]  # 51 actions: a second call
+            + [cu("w1", "wait", duration=30)]                         # waited here, never sent
+            + [cu("e", "type", text="")]                              # nothing to type: OK, nothing sent
+            + [cu("h", "hold_key", text="shift", duration=60)])       # over the desktop's limit
+        calls = desktop_calls()
+        self.assertEqual([len(c[2]["actions"]) for c in calls], [50, 1])
+        self.assertEqual([len(a["text"].encode()) for a in calls[0][2]["actions"][:2]], [10000, 2000])
+        self.assertEqual(slept, [30.0])
+        self.assertNotIn("wait", [a["type"] for c in calls for a in c[2]["actions"]])
+        self.assertEqual([r.get("is_error", False) for r in out], [False] * 52 + [True])
+        self.assertIn("10 seconds", out[-1]["content"][0]["text"])
+
     def test_anthropic_single_computer_tool(self):
         out = self.sb.desktop.anthropic([
             {"id": "x", "name": "computer", "input": {"action": "scroll", "coordinate": [3, 4],

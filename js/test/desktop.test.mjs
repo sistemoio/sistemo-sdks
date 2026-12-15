@@ -161,6 +161,28 @@ describe("desktop", () => {
     assert.deepEqual(desktopCalls().at(-1)[2].actions, [{ type: "click", button: "left", count: 1, x: 1, y: 2 }]);
   });
 
+  it("anthropic: keeps each call within the limits", async (t) => {
+    const slept = [];
+    const real = sdk.SandboxDesktop.sleep;
+    sdk.SandboxDesktop.sleep = async (ms) => { slept.push(ms); };
+    t.after(() => { sdk.SandboxDesktop.sleep = real; });
+    const cu = (id, name, input) => ({ type: "tool_use", id, name, toolset_name: "computer", input });
+    const out = await sb.desktop.anthropic([
+      cu("w0", "type", { text: "é".repeat(6000) }),                       // 12,000 bytes: two type actions
+      ...Array.from({ length: 49 }, (_, i) => cu(`m${i}`, "mouse_move", { coordinate: [i, i] })), // a second call
+      cu("w1", "wait", { duration: 30 }),                                 // waited here, never sent
+      cu("e", "type", { text: "" }),                                      // nothing to type
+      cu("h", "hold_key", { text: "shift", duration: 60 }),               // over the desktop's limit
+    ]);
+    const calls = desktopCalls();
+    assert.deepEqual(calls.map((c) => c[2].actions.length), [50, 1]);
+    assert.deepEqual(calls[0][2].actions.slice(0, 2).map((a) => Buffer.byteLength(a.text)), [10000, 2000]);
+    assert.deepEqual(slept, [30000]);
+    assert.ok(!calls.some((c) => c[2].actions.some((a) => a.type === "wait")));
+    assert.deepEqual(out.map((r) => r.is_error ?? false), [...Array(52).fill(false), true]);
+    assert.match(out.at(-1).content[0].text, /10 seconds/);
+  });
+
   it("anthropic: the single computer tool", async () => {
     const out = await sb.desktop.anthropic([
       { id: "x", name: "computer", input: { action: "scroll", coordinate: [3, 4], scroll_direction: "up", scroll_amount: 2 } },
