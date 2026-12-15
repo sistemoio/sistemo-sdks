@@ -2192,13 +2192,16 @@ function planBlock(raw: unknown): PlannedBlock {
   const b = (raw ?? {}) as Record<string, unknown>;
   let name = typeof b.name === "string" ? b.name : "";
   const inp: Record<string, unknown> = { ...((b.input ?? {}) as Record<string, unknown>) };
-  const toolsetName = b.toolset_name;
-  const toolset = toolsetName === "computer" || name !== "computer";
-  if (name === "computer") {
+  // Only computer calls: a toolset member carries toolset_name "computer"; the
+  // single tool is named "computer". Text, thinking and your own tools' blocks
+  // are skipped.
+  const toolset = b.toolset_name === "computer";
+  if ((b.type !== undefined && b.type !== "tool_use") || (!toolset && name !== "computer")) {
+    return { id: "", name, toolset, kind: "", actions: [], region: null };
+  }
+  if (!toolset) {
     name = typeof inp.action === "string" ? inp.action : "";
     delete inp.action;
-  } else if (toolsetName !== undefined && toolsetName !== null && toolsetName !== "computer") {
-    return { id: "", name, toolset, kind: "", actions: [], region: null };
   }
   const out: PlannedBlock = { id: String(b.id ?? ""), name, toolset, kind: "act", actions: [], region: null };
   const mods = name.endsWith("click") || name === "scroll" || name === "left_click_drag" ? xMods(inp.text) : [];

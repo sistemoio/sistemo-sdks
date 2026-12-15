@@ -181,10 +181,10 @@ class DesktopTest(unittest.TestCase):
     def test_anthropic_stops_at_the_first_failure_and_answers_every_block(self):
         ST.fail_at = 1
         blocks = [
-            {"id": "a", "name": "mouse_move", "input": {"coordinate": [1, 1]}},
-            {"id": "b", "name": "type", "input": {"text": "x"}},
-            {"id": "c", "name": "key", "input": {"text": "Return"}},
-            {"id": "d", "name": "screenshot", "input": {}},
+            {"id": "a", "name": "mouse_move", "toolset_name": "computer", "input": {"coordinate": [1, 1]}},
+            {"id": "b", "name": "type", "toolset_name": "computer", "input": {"text": "x"}},
+            {"id": "c", "name": "key", "toolset_name": "computer", "input": {"text": "Return"}},
+            {"id": "d", "name": "screenshot", "toolset_name": "computer", "input": {}},
         ]
         out = self.sb.desktop.anthropic(blocks)
         self.assertEqual([r["tool_use_id"] for r in out], ["a", "b", "c", "d"])
@@ -194,6 +194,18 @@ class DesktopTest(unittest.TestCase):
         for r in out[2:]:
             self.assertTrue(r["is_error"])
             self.assertIn("Not executed", r["content"][0]["text"])
+
+    def test_anthropic_skips_everything_but_computer_calls(self):
+        out = self.sb.desktop.anthropic([
+            {"type": "thinking", "thinking": ""},
+            {"type": "text", "text": "Clicking the button."},
+            {"type": "tool_use", "id": "mine", "name": "lookup", "input": {"q": "x"}},
+            {"type": "tool_use", "id": "t1", "name": "left_click", "toolset_name": "computer", "input": {"coordinate": [1, 2]}},
+        ])
+        self.assertEqual([r["tool_use_id"] for r in out], ["t1"])
+        self.assertNotIn("is_error", out[0])
+        self.assertEqual(desktop_calls()[-1][2]["actions"],
+                         [{"type": "click", "button": "left", "count": 1, "x": 1, "y": 2}])
 
     def test_anthropic_single_computer_tool(self):
         out = self.sb.desktop.anthropic([

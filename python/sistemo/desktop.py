@@ -323,11 +323,16 @@ def _block(raw: Any) -> dict:
     b = _as_dict(raw)
     name = b.get("name") or ""
     inp = dict(b.get("input") or {})
-    toolset = b.get("toolset_name") == "computer" or name != "computer"
-    if name == "computer":
-        name = inp.pop("action", "")
-    elif b.get("toolset_name") not in (None, "computer"):
+    # Only computer calls: a toolset member carries toolset_name "computer"; the
+    # single tool is named "computer". Text, thinking and your own tools' blocks
+    # are skipped.
+    if b.get("type", "tool_use") != "tool_use":
         return {"kind": ""}
+    toolset = b.get("toolset_name") == "computer"
+    if not toolset and name != "computer":
+        return {"kind": ""}
+    if not toolset:
+        name = inp.pop("action", "")
     out = {"id": b.get("id"), "name": name, "toolset": toolset, "actions": [], "region": None, "kind": "act"}
     mods = _mods(inp.get("text")) if name.endswith("click") or name in ("scroll", "left_click_drag") else []
     m = {"modifiers": mods} if mods else {}

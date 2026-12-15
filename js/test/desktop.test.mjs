@@ -134,10 +134,10 @@ describe("desktop", () => {
   it("anthropic: stops at the first failure and answers every block", async () => {
     st.failAt = 1;
     const out = await sb.desktop.anthropic([
-      { id: "a", name: "mouse_move", input: { coordinate: [1, 1] } },
-      { id: "b", name: "type", input: { text: "x" } },
-      { id: "c", name: "key", input: { text: "Return" } },
-      { id: "d", name: "screenshot", input: {} },
+      { id: "a", name: "mouse_move", toolset_name: "computer", input: { coordinate: [1, 1] } },
+      { id: "b", name: "type", toolset_name: "computer", input: { text: "x" } },
+      { id: "c", name: "key", toolset_name: "computer", input: { text: "Return" } },
+      { id: "d", name: "screenshot", toolset_name: "computer", input: {} },
     ]);
     assert.deepEqual(out.map((r) => r.tool_use_id), ["a", "b", "c", "d"]);
     assert.equal(out[0].is_error, undefined);
@@ -147,6 +147,18 @@ describe("desktop", () => {
       assert.equal(r.is_error, true);
       assert.match(r.content[0].text, /Not executed/);
     }
+  });
+
+  it("anthropic: skips everything but computer calls", async () => {
+    const out = await sb.desktop.anthropic([
+      { type: "thinking", thinking: "" },
+      { type: "text", text: "Clicking the button." },
+      { type: "tool_use", id: "mine", name: "lookup", input: { q: "x" } },
+      { type: "tool_use", id: "t1", name: "left_click", toolset_name: "computer", input: { coordinate: [1, 2] } },
+    ]);
+    assert.deepEqual(out.map((r) => r.tool_use_id), ["t1"]);
+    assert.equal(out[0].is_error, undefined);
+    assert.deepEqual(desktopCalls().at(-1)[2].actions, [{ type: "click", button: "left", count: 1, x: 1, y: 2 }]);
   });
 
   it("anthropic: the single computer tool", async () => {
