@@ -211,7 +211,7 @@ describe("desktop", () => {
     ]);
     assert.equal(out.type, "computer_call_output");
     assert.equal(out.call_id, "c1");
-    assert.equal(out.output.image_url, "data:image/png;base64," + PNG64);
+    assert.deepEqual(out.output, { type: "computer_screenshot", image_url: "data:image/png;base64," + PNG64, detail: "original" });
   });
 
   it("a desktop sandbox defaults to 2 GB", async () => {

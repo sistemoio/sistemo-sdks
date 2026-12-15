@@ -1944,7 +1944,7 @@ export interface AnthropicToolResult {
 export interface OpenAIComputerCallOutput {
   type: "computer_call_output";
   call_id: unknown;
-  output: { type: "computer_screenshot"; image_url: string };
+  output: { type: "computer_screenshot"; image_url: string; detail: "original" };
 }
 
 interface PlannedBlock {
@@ -2210,7 +2210,7 @@ export class SandboxDesktop {
     return {
       type: "computer_call_output",
       call_id: call.call_id,
-      output: { type: "computer_screenshot", image_url: "data:image/png;base64," + r.screenshot.base64 },
+      output: { type: "computer_screenshot", image_url: "data:image/png;base64," + r.screenshot.base64, detail: "original" },
     };
   }
 }

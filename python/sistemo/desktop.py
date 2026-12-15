@@ -314,7 +314,8 @@ class Desktop:
         return {
             "type": "computer_call_output",
             "call_id": call.get("call_id"),
-            "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + r.screenshot.base64},
+            "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + r.screenshot.base64,
+                       "detail": "original"},
         }
 
 

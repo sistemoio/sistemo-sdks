@@ -257,7 +257,8 @@ class DesktopTest(unittest.TestCase):
         ])
         self.assertEqual(out["type"], "computer_call_output")
         self.assertEqual(out["call_id"], "c1")
-        self.assertEqual(out["output"]["image_url"], "data:image/png;base64," + base64.b64encode(PNG).decode())
+        self.assertEqual(out["output"], {"type": "computer_screenshot", "detail": "original",
+                                         "image_url": "data:image/png;base64," + base64.b64encode(PNG).decode()})
 
     # ── create ─────────────────────────────────────────────────────────
     def test_desktop_sandbox_defaults_to_2_gb(self):
