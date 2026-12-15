@@ -19,6 +19,7 @@ from .errors import (
     _InvalidArgumentTypeError,
 )
 from .files import Files
+from .desktop import Desktop
 from .previews import Preview, Previews, create_preview
 from .jobs import Job
 
@@ -105,7 +106,7 @@ class Sandbox:
         base_url: str | None = None,
         name: str = "",
         vcpus: int = 1,
-        memory_mb: int = 1024,
+        memory_mb: int | None = None,
         rootfs_size_gb: int = 10,
         stack: str = "base",
         metadata: dict | None = None,
@@ -137,6 +138,11 @@ class Sandbox:
         server sets them so HTTPS clients trust the machine's own CA.
         """
         _check_network_args(network, allow)
+        if memory_mb is None:
+            # The desktop's measured floor is 2 GB (three heavy pages leave ~1.1 GB
+            # free; on 1 GB, 165 MB). Every other image keeps 1 GB, which the free
+            # plan's per-machine maximum also allows.
+            memory_mb = 2048 if stack == "desktop" else 1024
         self._client = client or Client(api_key=api_key, base_url=base_url)
         body: dict = {
             "name": name,
@@ -185,6 +191,7 @@ class Sandbox:
         self.secrets = _Secrets(self)
         self.files = Files(self)
         self.previews = Previews(self)
+        self.desktop = Desktop(self)
         self._apply_machine(machine)
 
     @classmethod
@@ -225,6 +232,7 @@ class Sandbox:
         self.secrets = _Secrets(self)
         self.files = Files(self)
         self.previews = Previews(self)
+        self.desktop = Desktop(self)
         self._apply_machine(rec)
         return self
 

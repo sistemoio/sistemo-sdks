@@ -18,7 +18,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the API refuses generic library UAs with a 403.
 // Browsers ignore attempts to set User-Agent and send their own, so this is a
 // no-op there.
-const USER_AGENT = "@sistemo/sdk/0.4.1";
+const USER_AGENT = "@sistemo/sdk/0.5.0";
 
 /** One page of command output: the most the API gives in one answer. */
 const OUTPUT_PAGE = 1 << 20;
@@ -164,6 +164,25 @@ export class PublicPreviewUnavailableError extends APIError {}
  * links on its most ports (5). Revoke one with `sb.previews.revoke(...)`.
  */
 export class PreviewLimitError extends APIError {}
+
+/**
+ * 409 `desktop_not_running` — the sandbox's desktop is not running. A desktop
+ * sandbox starts it at boot; one stopped by hand is started again with
+ * `sb.run("systemctl start sistemo-desktop")`.
+ */
+export class DesktopNotRunningError extends APIError {}
+
+/** 501 from a desktop call — this sandbox has no desktop. Create it with `stack: "desktop"`. */
+export class NoDesktopError extends APIError {}
+
+/** A desktop helper's action failed on the machine; `result.error` says which. */
+export class DesktopActionError extends SistemoError {
+  readonly result: DesktopResult;
+  constructor(result: DesktopResult) {
+    super(result.error ? `action ${result.error.action} failed: ${result.error.message}` : "a desktop action failed");
+    this.result = result;
+  }
+}
 
 export class NotFoundError extends APIError {}
 /** 429 — rate limited. */
@@ -328,6 +347,7 @@ function apiError(
     if (code === "machine_out_of_memory") return new OutOfMemoryError(status, detail, code, body, extra);
     if (code === "machine_not_running") return new MachineNotRunningError(status, detail, code, body, extra);
     if (code === "preview_limit") return new PreviewLimitError(status, detail, code, body, extra);
+    if (code === "desktop_not_running") return new DesktopNotRunningError(status, detail, code, body, extra);
     // exec_id_in_use / conflict: a plain APIError — nothing started.
   }
   if (status === 501) return new AsyncExecUnsupportedError(status, detail, code, body, extra);
@@ -1816,6 +1836,566 @@ export class SandboxPreviews {
   }
 }
 
+// ── Desktop ──────────────────────────────────────────────────────────────
+
+/** One action of a desktop call, in the API's own shape (see the docs). */
+export type DesktopAction =
+  | { type: "click"; x?: number; y?: number; button?: "left" | "right" | "middle"; count?: number; modifiers?: string[] }
+  | { type: "move"; x: number; y: number }
+  | { type: "drag"; path: number[][]; button?: "left" | "right" | "middle"; modifiers?: string[] }
+  | { type: "mouse_down" | "mouse_up"; button?: "left" | "right" | "middle"; x?: number; y?: number }
+  | { type: "scroll"; dx?: number; dy?: number; x?: number; y?: number; modifiers?: string[] }
+  | { type: "type"; text: string }
+  | { type: "key"; keys: string; repeat?: number }
+  | { type: "hold_key"; keys: string; duration_ms: number }
+  | { type: "wait"; duration_ms: number };
+
+export interface Screenshot {
+  format: "png" | "jpeg";
+  width: number;
+  height: number;
+  data: Uint8Array;
+  /** The image as base64, for a model's image block. */
+  base64: string;
+}
+
+export interface DesktopActionFailure {
+  /** 0-based index of the action that failed. Nothing after it ran. */
+  action: number;
+  message: string;
+}
+
+/** The answer to one desktop call. `error` is null when every action ran. */
+export interface DesktopResult {
+  running: boolean;
+  width: number;
+  height: number;
+  cursor: { x: number; y: number };
+  executed: number;
+  error: DesktopActionFailure | null;
+  screenshot: Screenshot | null;
+}
+
+function toDesktopResult(d: Record<string, unknown>): DesktopResult {
+  const cur = (d.cursor ?? {}) as Record<string, unknown>;
+  const err = d.error as Record<string, unknown> | null | undefined;
+  const shot = d.screenshot as Record<string, unknown> | null | undefined;
+  const b64 = shot ? String(shot.data ?? "") : "";
+  return {
+    running: Boolean(d.running),
+    width: Number(d.width ?? 0),
+    height: Number(d.height ?? 0),
+    cursor: { x: Number(cur.x ?? 0), y: Number(cur.y ?? 0) },
+    executed: Number(d.executed ?? 0),
+    error: err ? { action: Number(err.action ?? 0), message: String(err.message ?? "") } : null,
+    screenshot: shot
+      ? {
+          format: String(shot.format ?? "") as "png" | "jpeg",
+          width: Number(shot.width ?? 0),
+          height: Number(shot.height ?? 0),
+          data: fromBase64(b64),
+          base64: b64,
+        }
+      : null,
+  };
+}
+
+// OpenAI and Anthropic key names → X key names the machine understands.
+const KEY_NAMES: Record<string, string> = {
+  enter: "Return", return: "Return", esc: "Escape", escape: "Escape",
+  backspace: "BackSpace", tab: "Tab", space: "space", delete: "Delete", del: "Delete",
+  up: "Up", down: "Down", left: "Left", right: "Right",
+  arrowup: "Up", arrowdown: "Down", arrowleft: "Left", arrowright: "Right",
+  home: "Home", end: "End", pageup: "Page_Up", pagedown: "Page_Down",
+  ctrl: "ctrl", control: "ctrl", alt: "alt", option: "alt", shift: "shift",
+  cmd: "super", command: "super", meta: "super", super: "super", win: "super",
+};
+
+function xKey(name: string): string {
+  return Object.prototype.hasOwnProperty.call(KEY_NAMES, name.toLowerCase()) ? KEY_NAMES[name.toLowerCase()] : name;
+}
+
+/** "ctrl+Enter" / "CTRL+A" → "ctrl+Return" / "ctrl+a". */
+function xKeys(combo: string): string {
+  let out = combo.split("+").map(xKey);
+  // A single letter keeps its case only on its own ("A" types A); in a combo a
+  // modifier does the shifting.
+  if (out.length > 1) out = out.map((p) => (p.length === 1 ? p.toLowerCase() : p));
+  return out.join("+");
+}
+
+function xMods(text: unknown): string[] {
+  return typeof text === "string" && text ? text.split("+").map(xKey) : [];
+}
+
+/** An Anthropic `tool_result` block. */
+export interface AnthropicToolResult {
+  type: "tool_result";
+  tool_use_id: string;
+  toolset_name?: "computer";
+  is_error?: boolean;
+  content: Array<
+    | { type: "text"; text: string }
+    | { type: "image"; source: { type: "base64"; media_type: "image/png"; data: string } }
+  >;
+}
+
+/** An OpenAI `computer_call_output` item. */
+export interface OpenAIComputerCallOutput {
+  type: "computer_call_output";
+  call_id: unknown;
+  output: { type: "computer_screenshot"; image_url: string; detail: "original" };
+}
+
+interface PlannedBlock {
+  id: string;
+  name: string;
+  toolset: boolean;
+  kind: "" | "act" | "shot" | "error" | "sleep";
+  actions: DesktopAction[];
+  region: number[] | null;
+  message?: string;
+  seconds?: number;
+}
+
+const MAX_ACTIONS = 50; // per call (the API's limit)
+const MAX_TEXT_BYTES = 10000; // per type action
+const MAX_WAIT_MS = 10000; // per wait or hold_key
+
+/** Split text into pieces of at most MAX_TEXT_BYTES UTF-8 bytes, never inside a character. */
+function textChunks(text: string): string[] {
+  const enc = new TextEncoder();
+  const out: string[] = [];
+  let cur = "";
+  let size = 0;
+  for (const ch of text) {
+    const n = enc.encode(ch).length;
+    if (size + n > MAX_TEXT_BYTES) {
+      out.push(cur);
+      cur = "";
+      size = 0;
+    }
+    cur += ch;
+    size += n;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+
+const NOT_EXECUTED = "Not executed: an earlier computer action in this turn failed.";
+
+/**
+ * The desktop of one sandbox — `sb.desktop`. One call is one turn of an agent
+ * doing computer use: a batch of mouse and keyboard actions, run in order, then
+ * optionally one screenshot.
+ *
+ * ```ts
+ * const sb = await Sandbox.create({ stack: "desktop" });
+ * await sb.desktop.click(640, 400);
+ * await sb.desktop.type("hello");
+ * const r = await sb.desktop.act([{ type: "key", keys: "Return" }], { screenshot: "png" });
+ * ```
+ */
+export class SandboxDesktop {
+  /** @internal How `anthropic()` waits out a `wait` call; tests replace it. */
+  static sleep: (ms: number) => Promise<void> = (ms) => sleep(ms);
+  /** How long the first action waits for a desktop that is still starting (it is up ~1.5 s after the machine). */
+  readyTimeoutMs = 30_000;
+  private ready = false;
+
+  /** @internal */
+  constructor(
+    private readonly client: Client,
+    private readonly id: () => string,
+    private readonly runScript: (script: string) => Promise<ExecResult>,
+  ) {}
+
+  /**
+   * Run `actions` in order, then take one screenshot if `screenshot` is "png"
+   * or "jpeg" (`region` = [x0, y0, x1, y1] for part of the screen).
+   *
+   * An action that fails does NOT throw: the result's `error` names it and
+   * nothing after it ran. ⚠ Never retried automatically: a repeated click is a
+   * second click. If the call fails without an answer, take a screenshot
+   * before repeating it.
+   */
+  async act(
+    actions: DesktopAction[],
+    opts: { screenshot?: "png" | "jpeg"; region?: number[] } = {},
+  ): Promise<DesktopResult> {
+    if (!Array.isArray(actions)) {
+      throw new InvalidArgumentError("actions must be an array of actions, not one action");
+    }
+    await this.waitReady();
+    const body: Record<string, unknown> = { actions };
+    if (opts.screenshot) body.screenshot = opts.screenshot;
+    if (opts.region !== undefined) body.region = opts.region;
+    const rec = await noDesktop(() =>
+      this.client.request<Record<string, unknown>>(
+        "POST", `/v1/machines/${seg(this.id())}/desktop/actions`, body, { maxRetries: 0 },
+      ),
+    );
+    return toDesktopResult(rec);
+  }
+
+  /**
+   * Before the first action: wait for the desktop to come up. A new desktop
+   * machine is running a moment before its desktop is. Waits once; after the
+   * desktop has been seen running, `DesktopNotRunningError` means someone
+   * stopped it, and is thrown at once.
+   */
+  private async waitReady(): Promise<void> {
+    if (this.ready) return;
+    const deadline = Date.now() + this.readyTimeoutMs;
+    for (;;) {
+      try {
+        if ((await this.status()).running) break;
+      } catch (e) {
+        if (!(e instanceof DesktopNotRunningError)) break; // the action reports it
+      }
+      if (Date.now() >= deadline) break;
+      await sleep(250);
+    }
+    this.ready = true;
+  }
+
+  /** Whether the desktop runs, its size and the pointer. */
+  async status(): Promise<DesktopResult> {
+    const rec = await noDesktop(() =>
+      this.client.request<Record<string, unknown>>("GET", `/v1/machines/${seg(this.id())}/desktop`),
+    );
+    return toDesktopResult(rec);
+  }
+
+  private async one(action: DesktopAction): Promise<DesktopResult> {
+    const r = await this.act([action]);
+    if (r.error) throw new DesktopActionError(r);
+    return r;
+  }
+
+  /** The screen (or `region` of it) as PNG or JPEG. */
+  async screenshot(format: "png" | "jpeg" = "png", opts: { region?: number[] } = {}): Promise<Screenshot> {
+    const r = await this.act([], { screenshot: format, region: opts.region });
+    if (!r.screenshot) throw new DesktopActionError(r);
+    return r.screenshot;
+  }
+
+  /** Click at (x, y), or where the pointer is. */
+  async click(
+    x?: number,
+    y?: number,
+    opts: { button?: "left" | "right" | "middle"; count?: number; modifiers?: string[] } = {},
+  ): Promise<DesktopResult> {
+    const a: DesktopAction = { type: "click", button: opts.button ?? "left", count: opts.count ?? 1 };
+    if (x !== undefined || y !== undefined) Object.assign(a, { x, y });
+    if (opts.modifiers?.length) a.modifiers = opts.modifiers;
+    return this.one(a);
+  }
+
+  doubleClick(x?: number, y?: number): Promise<DesktopResult> {
+    return this.click(x, y, { count: 2 });
+  }
+
+  rightClick(x?: number, y?: number): Promise<DesktopResult> {
+    return this.click(x, y, { button: "right" });
+  }
+
+  move(x: number, y: number): Promise<DesktopResult> {
+    return this.one({ type: "move", x, y });
+  }
+
+  /** Press at the first point, move through the rest, release. */
+  drag(path: number[][]): Promise<DesktopResult> {
+    return this.one({ type: "drag", path: path.map((p) => [...p]) });
+  }
+
+  /** Scroll by wheel clicks: `dy` > 0 is down. */
+  scroll(dy = 3, dx = 0, at: { x?: number; y?: number } = {}): Promise<DesktopResult> {
+    const a: DesktopAction = { type: "scroll" };
+    if (dy) a.dy = dy;
+    if (dx) a.dx = dx;
+    if (at.x !== undefined || at.y !== undefined) Object.assign(a, { x: at.x, y: at.y });
+    return this.one(a);
+  }
+
+  /** Type `text` exactly as written. */
+  type(text: string): Promise<DesktopResult> {
+    return this.one({ type: "type", text });
+  }
+
+  /** Press a key or a combination: "Return", "ctrl+l". */
+  key(keys: string, repeat = 1): Promise<DesktopResult> {
+    return this.one({ type: "key", keys: xKeys(keys), repeat });
+  }
+
+  wait(seconds: number): Promise<DesktopResult> {
+    return this.one({ type: "wait", duration_ms: Math.max(1, Math.trunc(seconds * 1000)) });
+  }
+
+  /** Open `url` in the desktop's browser. */
+  async open(url: string): Promise<void> {
+    if (typeof url !== "string" || !url || url.includes("\n")) {
+      throw new InvalidArgumentError("url must be a non-empty single-line string");
+    }
+    await this.waitReady();
+    const r = await this.runScript(`setsid chromium-desktop ${shQuote(url)} >/dev/null 2>&1 < /dev/null &`);
+    if (r.exitCode !== 0) {
+      throw new DesktopActionError({
+        running: true, width: 0, height: 0, cursor: { x: 0, y: 0 }, executed: 0,
+        error: { action: 0, message: r.stderr || "could not open the browser" }, screenshot: null,
+      });
+    }
+  }
+
+  /**
+   * Run Claude's computer-use calls from one turn; return their tool results,
+   * one per computer block, in block order.
+   *
+   * `toolUses` are the turn's `tool_use` blocks of the `computer_toolset_20260801`
+   * toolset (name = the member, e.g. `left_click`) or of the single `computer`
+   * tool (`input.action`). Other tools' blocks are skipped — answer those
+   * yourself. They run in order, in as few calls as screenshots allow; after a
+   * failure every later block answers "Not executed", as the toolset requires.
+   */
+  async anthropic(toolUses: Iterable<unknown>): Promise<AnthropicToolResult[]> {
+    const blocks = [...toolUses].map(planBlock).filter((b) => b.kind !== "");
+    const answers = new Map<string, AnthropicToolResult>();
+    let pending: PlannedBlock[] = [];
+    let actions: DesktopAction[] = [];
+    let failed = false;
+
+    const flush = async (shot: PlannedBlock | null) => {
+      if (!actions.length && !shot && pending.every((b) => b.name !== "cursor_position")) {
+        for (const b of pending) answers.set(b.id, toolResult(b, { text: "OK" })); // e.g. an empty `type`
+        pending = [];
+        return;
+      }
+      const r = await this.act(actions, shot ? { screenshot: "png", region: shot.region ?? undefined } : {});
+      let done = 0;
+      for (const b of pending) {
+        const n = b.actions.length;
+        if (r.error && done + n > r.executed) {
+          answers.set(b.id, toolResult(b, { error: r.error.message }));
+          failed = true;
+          break;
+        }
+        answers.set(b.id, toolResult(b, { text: b.name === "cursor_position" ? `X=${r.cursor.x}, Y=${r.cursor.y}` : "OK" }));
+        done += n;
+      }
+      if (!failed && shot) answers.set(shot.id, toolResult(shot, { image: r.screenshot }));
+      pending = [];
+      actions = [];
+    };
+
+    for (const b of blocks) {
+      if (failed) break;
+      if (b.kind === "error") {
+        if (pending.length) await flush(null); // the blocks before it still run
+        if (!failed) {
+          answers.set(b.id, toolResult(b, { error: b.message ?? "unsupported" }));
+          failed = true;
+        }
+      } else if (b.kind === "shot") {
+        await flush(b);
+      } else if (b.kind === "sleep") {
+        // Waiting needs nothing from the screen: run what came before, then wait
+        // here, so a long wait never counts against a call.
+        if (pending.length) await flush(null);
+        if (!failed) {
+          await SandboxDesktop.sleep((b.seconds ?? 1) * 1000);
+          answers.set(b.id, toolResult(b, { text: "OK" }));
+        }
+      } else {
+        if (pending.length && actions.length + b.actions.length > MAX_ACTIONS) {
+          await flush(null);
+          if (failed) break;
+        }
+        pending.push(b);
+        actions.push(...b.actions);
+      }
+    }
+    if (pending.length && !failed) await flush(null);
+    return blocks.map((b) => answers.get(b.id) ?? toolResult(b, { error: NOT_EXECUTED }));
+  }
+
+  /**
+   * Run an OpenAI `computer_call` (its `actions` list) and return the
+   * `computer_call_output` with the screenshot taken after them.
+   *
+   * ⚠ Pending safety checks are yours to handle before calling this.
+   */
+  async openai(computerCall: unknown): Promise<OpenAIComputerCallOutput> {
+    const call = (computerCall ?? {}) as Record<string, unknown>;
+    const acts = Array.isArray(call.actions) ? call.actions : call.action ? [call.action] : [];
+    const batch = acts
+      .map((a) => openaiAction((a ?? {}) as Record<string, unknown>))
+      .filter((a): a is DesktopAction => a !== null);
+    const r = await this.act(batch, { screenshot: "png" });
+    if (r.error || !r.screenshot) throw new DesktopActionError(r);
+    return {
+      type: "computer_call_output",
+      call_id: call.call_id,
+      output: { type: "computer_screenshot", image_url: "data:image/png;base64," + r.screenshot.base64, detail: "original" },
+    };
+  }
+}
+
+async function noDesktop<T>(f: () => Promise<T>): Promise<T> {
+  try {
+    return await f();
+  } catch (e) {
+    if (e instanceof APIError && e.status === 501) {
+      throw new NoDesktopError(e.status, e.detail, e.code, e.body, { requestId: e.requestId });
+    }
+    throw e;
+  }
+}
+
+function xy(c: unknown): { x?: number; y?: number } {
+  return Array.isArray(c) && c.length >= 2 ? { x: Math.trunc(Number(c[0])), y: Math.trunc(Number(c[1])) } : {};
+}
+
+const SCROLL: Record<string, [number, number]> = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+const CLICKS: Record<string, ["left" | "right" | "middle", number]> = {
+  left_click: ["left", 1], right_click: ["right", 1], middle_click: ["middle", 1],
+  double_click: ["left", 2], triple_click: ["left", 3],
+};
+
+/** One Anthropic tool_use block → what to run, or kind "" to skip it. */
+function planBlock(raw: unknown): PlannedBlock {
+  const b = (raw ?? {}) as Record<string, unknown>;
+  let name = typeof b.name === "string" ? b.name : "";
+  const inp: Record<string, unknown> = { ...((b.input ?? {}) as Record<string, unknown>) };
+  // Only computer calls: a toolset member carries toolset_name "computer"; the
+  // single tool is named "computer". Text, thinking and your own tools' blocks
+  // are skipped.
+  const toolset = b.toolset_name === "computer";
+  if ((b.type !== undefined && b.type !== "tool_use") || (!toolset && name !== "computer")) {
+    return { id: "", name, toolset, kind: "", actions: [], region: null };
+  }
+  if (!toolset) {
+    name = typeof inp.action === "string" ? inp.action : "";
+    delete inp.action;
+  }
+  const out: PlannedBlock = { id: String(b.id ?? ""), name, toolset, kind: "act", actions: [], region: null };
+  const mods = name.endsWith("click") || name === "scroll" || name === "left_click_drag" ? xMods(inp.text) : [];
+  const m = mods.length ? { modifiers: mods } : {};
+  const ms = (v: unknown) => Math.trunc(Number(v || 1) * 1000);
+  if (name === "screenshot") {
+    out.kind = "shot";
+  } else if (name === "zoom") {
+    out.kind = "shot";
+    out.region = Array.isArray(inp.region) ? inp.region.map((v) => Math.trunc(Number(v))) : [];
+  } else if (name in CLICKS) {
+    const [button, count] = CLICKS[name];
+    out.actions = [{ type: "click", button, count, ...xy(inp.coordinate), ...m }];
+  } else if (name === "left_click_drag") {
+    const p = (c: unknown) => (Array.isArray(c) ? c.map(Number) : []);
+    out.actions = [{ type: "drag", path: [p(inp.start_coordinate), p(inp.coordinate)], ...m }];
+  } else if (name === "mouse_move") {
+    out.actions = [{ type: "move", ...xy(inp.coordinate) } as DesktopAction];
+  } else if (name === "left_mouse_down" || name === "left_mouse_up") {
+    out.actions = [{ type: name.endsWith("down") ? "mouse_down" : "mouse_up", button: "left" }];
+  } else if (name === "scroll") {
+    const [dx, dy] = SCROLL[String(inp.scroll_direction ?? "down")] ?? [0, 1];
+    const n = Math.trunc(Number(inp.scroll_amount || 3));
+    const a: DesktopAction = { type: "scroll", ...xy(inp.coordinate), ...m };
+    if (dx) a.dx = dx * n;
+    if (dy) a.dy = dy * n;
+    out.actions = [a];
+  } else if (name === "type") {
+    out.actions = textChunks(String(inp.text ?? "")).map((text) => ({ type: "type", text }) as DesktopAction);
+    if (out.actions.length > MAX_ACTIONS) {
+      out.kind = "error";
+      out.actions = [];
+      out.message = `text over ${MAX_ACTIONS * MAX_TEXT_BYTES} bytes is too long to type at once`;
+    }
+  } else if (name === "key") {
+    const a: DesktopAction = { type: "key", keys: xKeys(String(inp.text ?? "")) };
+    if (inp.repeat) a.repeat = Math.trunc(Number(inp.repeat));
+    out.actions = [a];
+  } else if (name === "hold_key") {
+    const d = Math.max(1, ms(inp.duration));
+    if (d > MAX_WAIT_MS) {
+      out.kind = "error";
+      out.message = `hold_key is limited to ${MAX_WAIT_MS / 1000} seconds on this desktop`;
+    } else {
+      out.actions = [{ type: "hold_key", keys: xKeys(String(inp.text ?? "")), duration_ms: d }];
+    }
+  } else if (name === "wait") {
+    out.kind = "sleep";
+    out.seconds = Math.min(300, Math.max(0, Number(inp.duration ?? 1) || 0));
+  } else if (name === "cursor_position") {
+    out.actions = [];
+  } else {
+    out.kind = "error";
+    out.message = `unsupported computer action ${JSON.stringify(name)}`;
+  }
+  return out;
+}
+
+function toolResult(
+  b: PlannedBlock,
+  r: { text?: string; image?: Screenshot | null; error?: string },
+): AnthropicToolResult {
+  const out: AnthropicToolResult = { type: "tool_result", tool_use_id: b.id, content: [] };
+  if (b.toolset) out.toolset_name = "computer";
+  if (r.error !== undefined) {
+    out.is_error = true;
+    out.content = [{ type: "text", text: r.error }];
+  } else if (r.image) {
+    out.content = [{ type: "image", source: { type: "base64", media_type: "image/png", data: r.image.base64 } }];
+  } else {
+    out.content = [{ type: "text", text: r.text || "OK" }];
+  }
+  return out;
+}
+
+function openaiAction(a: Record<string, unknown>): DesktopAction | null {
+  const t = a.type;
+  const keys = Array.isArray(a.keys) ? a.keys.map(String) : [];
+  const mods = ["click", "double_click", "drag", "move", "scroll"].includes(String(t)) ? keys.map(xKey) : [];
+  const m = mods.length ? { modifiers: mods } : {};
+  const pos = a.x != null && a.y != null ? { x: Math.trunc(Number(a.x)), y: Math.trunc(Number(a.y)) } : {};
+  const button = ({ wheel: "middle", left: "left", right: "right" } as const)[String(a.button ?? "left") as "left"] ?? "left";
+  switch (t) {
+    case "click":
+      return { type: "click", button, ...pos, ...m };
+    case "double_click":
+      return { type: "click", count: 2, ...pos, ...m };
+    case "move":
+      return { type: "move", ...pos } as DesktopAction;
+    case "drag": {
+      const pts = (Array.isArray(a.path) ? a.path : []).map((p) =>
+        Array.isArray(p)
+          ? [Math.trunc(Number(p[0])), Math.trunc(Number(p[1]))]
+          : [Math.trunc(Number((p as Record<string, unknown>).x)), Math.trunc(Number((p as Record<string, unknown>).y))],
+      );
+      return { type: "drag", path: pts, ...m };
+    }
+    case "scroll": {
+      // OpenAI scrolls in pixels; the desktop scrolls in wheel clicks (~100 px).
+      const clicks = (px: unknown) => {
+        const v = Math.trunc(Number(px || 0));
+        return v === 0 ? 0 : Math.max(1, Math.floor(Math.abs(v) / 100)) * Math.sign(v);
+      };
+      const s: DesktopAction = { type: "scroll", ...pos, ...m };
+      if (clicks(a.scroll_y)) s.dy = clicks(a.scroll_y);
+      if (clicks(a.scroll_x)) s.dx = clicks(a.scroll_x);
+      return s.dx !== undefined || s.dy !== undefined ? s : null;
+    }
+    case "keypress":
+      return keys.length ? { type: "key", keys: xKeys(keys.join("+")) } : null;
+    case "type":
+      return { type: "type", text: String(a.text ?? "") };
+    case "wait":
+      return { type: "wait", duration_ms: 1000 };
+    default:
+      return null; // screenshot: taken after the batch anyway
+  }
+}
+
 export class SandboxSecrets {
   /** @internal */
   _names: string[] = [];
@@ -1889,6 +2469,8 @@ export class Sandbox {
   readonly files: SandboxFiles;
   /** The preview links of this sandbox. */
   readonly previews: SandboxPreviews;
+  /** The desktop of a `desktop` sandbox: actions, screenshots, computer-use adapters. */
+  readonly desktop: SandboxDesktop;
   private readonly client: Client;
 
   private constructor(client: Client, id: string, state: string, rootVolumeId = "") {
@@ -1898,6 +2480,7 @@ export class Sandbox {
     this.rootVolumeId = rootVolumeId;
     this.files = new SandboxFiles(client, () => this.id, (script, timeout) => this.run(script, timeout));
     this.previews = new SandboxPreviews(client, () => this.id);
+    this.desktop = new SandboxDesktop(client, () => this.id, (script) => this.run(script));
     this.secrets = new SandboxSecrets(async (bind, unbind) => {
       this.applyMachine(
         await this.client.request<MachineRecord>("POST", `/v1/machines/${seg(this.id)}/secrets`, { bind, unbind }),
@@ -1911,7 +2494,8 @@ export class Sandbox {
     const body: Record<string, unknown> = {
       name: opts.name ?? "",
       vcpus: opts.vcpus ?? 1,
-      memory_mb: opts.memoryMb ?? 1024,
+      // The desktop's measured floor is 2 GB; every other image keeps 1 GB.
+      memory_mb: opts.memoryMb ?? (opts.stack === "desktop" ? 2048 : 1024),
       rootfs_size_gb: opts.rootfsSizeGb ?? 10,
       stack: opts.stack ?? "base",
       metadata: opts.metadata ?? {},
@@ -2497,6 +3081,7 @@ for (const [name, cls] of Object.entries({
   AsyncExecUnsupportedError, ExecStartUnconfirmed, TooManyExecsError,
   ProcessLimitError, DiskFullError, OutOfMemoryError, MachineNotRunningError,
   PublicPreviewRequiresPaymentError, PublicPreviewUnavailableError, PreviewLimitError,
+  DesktopNotRunningError, NoDesktopError, DesktopActionError,
   MachineTimeout, JobTimeout,
   FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, FileTooLargeError,
   PreconditionFailedError, FileIntegrityError, FileEncodingError, FileChangedError, TransferError, TransferCancelled,

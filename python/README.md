@@ -389,7 +389,56 @@ sb.previews.revoke_all()
   refused (403) even with the token.
 - Open a link in a tab, not an iframe.
 
+## Desktop
+
+A `desktop` sandbox has a screen (1280x800), a mouse, a keyboard and Chromium.
+`sb.desktop` drives it. One call runs a batch of actions in order and can take one
+screenshot at the end, so one turn of an agent is one request.
+
+```python
+with Sandbox(stack="desktop") as sb:          # 2 GB by default for this image
+    sb.desktop.open("https://example.com")
+    sb.desktop.click(640, 400)
+    sb.desktop.type("hello")
+    sb.desktop.key("ctrl+Return")
+    sb.desktop.screenshot().save("screen.png")
+
+    r = sb.desktop.act(
+        [{"type": "click", "x": 640, "y": 400}, {"type": "type", "text": "hi"}],
+        screenshot="png",
+    )
+    r.error        # None, or which action failed; nothing after it ran
+```
+
+Actions: `click`, `move`, `drag`, `mouse_down`, `mouse_up`, `scroll`, `type`, `key`,
+`hold_key`, `wait`. Up to 50 per call.
+
+- A failed action does not raise from `act()`: the result's `error` names it. The
+  helpers (`click`, `type`, ...) raise `DesktopActionError`.
+- ⚠ A desktop call is never sent twice: a repeated click is a second click. If a
+  call fails without an answer, take a screenshot and look before repeating it.
+- `NoDesktopError`: the sandbox has no desktop. `DesktopNotRunningError`: it was
+  stopped; `sb.run("systemctl start sistemo-desktop")` starts it again.
+
+### With a model's computer-use tool
+
+```python
+# Claude: the turn's tool_use blocks in, tool_result blocks out (other tools' blocks are skipped).
+results = sb.desktop.anthropic(response.content)
+
+# OpenAI: one computer_call in, its computer_call_output (with a screenshot) out.
+output = sb.desktop.openai(computer_call)
+```
+
+The Claude adapter runs a turn's actions in as few calls as its screenshots allow.
+After a failed action every later block answers "Not executed".
+
 ## Changelog
+
+### 0.5.0
+
+- `sb.desktop` drives the screen of a `desktop` sandbox: `act()` runs a batch of mouse and keyboard actions and can end with a screenshot; `click`, `type`, `key`, `scroll`, `drag`, `screenshot`, `open` and others make one call each. `anthropic()` and `openai()` run a model's computer-use calls and return its tool results. New errors: `NoDesktopError`, `DesktopNotRunningError`, `DesktopActionError`.
+- `Sandbox(stack="desktop")` asks for 2 GB of memory unless you pass `memory_mb`.
 
 ### 0.4.1
 
