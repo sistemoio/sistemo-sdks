@@ -25,6 +25,7 @@ class State:
         self.calls: list[tuple[str, str, dict]] = []
         self.fail_at = None  # index of the action that fails
         self.status = None  # (code, body) to answer instead
+        self.starting = 0  # status answers that say the desktop is still starting
 
 
 ST = State()
@@ -53,6 +54,9 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/v1/machines/m1" and self.command == "GET":
             return self.out(200, {"id": "m1", "state": "running"})
         if self.path.startswith("/v1/machines/m1/desktop"):
+            if self.command == "GET" and ST.starting > 0:
+                ST.starting -= 1
+                return self.out(409, {"code": "desktop_not_running", "detail": "starting"})
             if ST.status:
                 return self.out(*ST.status)
             acts = body.get("actions") or []
@@ -95,6 +99,7 @@ class DesktopTest(unittest.TestCase):
         self.c = Client(api_key="k", base_url=f"http://127.0.0.1:{self.srv.server_port}", retry_backoff=0.001, timeout=10)
         self.addCleanup(self.c.close)
         self.sb = Sandbox.connect("m1", client=self.c)
+        self.sb.desktop._ready = True  # the readiness wait has its own tests below
 
     # ── the one call ───────────────────────────────────────────────────
     def test_act_sends_the_batch_and_returns_the_result(self):
@@ -259,6 +264,27 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(out["call_id"], "c1")
         self.assertEqual(out["output"], {"type": "computer_screenshot", "detail": "original",
                                          "image_url": "data:image/png;base64," + base64.b64encode(PNG).decode()})
+
+    # ── the first action waits for a desktop that is still starting ─────
+    def test_first_action_waits_for_the_desktop(self):
+        sb = Sandbox.connect("m1", client=self.c)
+        ST.starting = 3  # three status answers say "not running yet"
+        sb.desktop.click(1, 2)
+        calls = desktop_calls()
+        self.assertEqual([c[0] for c in calls], ["GET"] * 4 + ["POST"], calls)
+        # Seen running once: a later 409 is someone stopping it, raised at once.
+        ST.status = (409, {"code": "desktop_not_running", "detail": "stopped"})
+        n = len(desktop_calls())
+        with self.assertRaises(DesktopNotRunningError):
+            sb.desktop.click(1, 2)
+        self.assertEqual(len(desktop_calls()) - n, 1, "it waited again")
+
+    def test_the_wait_gives_up_and_the_action_reports(self):
+        sb = Sandbox.connect("m1", client=self.c)
+        sb.desktop.READY_TIMEOUT = 0.3
+        ST.status = (409, {"code": "desktop_not_running", "detail": "stopped"})
+        with self.assertRaises(DesktopNotRunningError):
+            sb.desktop.click(1, 2)
 
     # ── create ─────────────────────────────────────────────────────────
     def test_desktop_sandbox_defaults_to_2_gb(self):

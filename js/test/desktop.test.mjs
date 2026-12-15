@@ -7,7 +7,7 @@ import * as sdk from "../dist/index.js";
 const PNG = Buffer.from("\x89PNG-fake", "latin1");
 const PNG64 = PNG.toString("base64");
 let st;
-const reset = () => { st = { calls: [], failAt: null, status: null }; };
+const reset = () => { st = { calls: [], failAt: null, status: null, starting: 0 }; };
 reset();
 
 const server = http.createServer((req, res) => {
@@ -24,6 +24,10 @@ const server = http.createServer((req, res) => {
     if (req.url === "/v1/machines" && req.method === "POST") return send(201, { id: "m1", state: "running", memory_mb: body.memory_mb });
     if (req.url === "/v1/machines/m1" && req.method === "GET") return send(200, { id: "m1", state: "running" });
     if (req.url.startsWith("/v1/machines/m1/desktop")) {
+      if (req.method === "GET" && st.starting > 0) {
+        st.starting--;
+        return send(409, { code: "desktop_not_running", detail: "starting" });
+      }
       if (st.status) return send(st.status[0], st.status[1]);
       const acts = body.actions ?? [];
       let cursor = { x: 0, y: 0 };
@@ -51,6 +55,7 @@ describe("desktop", () => {
     reset();
     client = new sdk.Client({ apiKey: "k", baseUrl: `http://127.0.0.1:${server.address().port}`, retryBackoffMs: 1 });
     sb = await sdk.Sandbox.connect("m1", { client });
+    sb.desktop.ready = true; // the readiness wait has its own tests
   });
 
   it("act sends the batch and returns the result", async () => {
@@ -212,6 +217,24 @@ describe("desktop", () => {
     assert.equal(out.type, "computer_call_output");
     assert.equal(out.call_id, "c1");
     assert.deepEqual(out.output, { type: "computer_screenshot", image_url: "data:image/png;base64," + PNG64, detail: "original" });
+  });
+
+  it("the first action waits for a desktop that is still starting", async () => {
+    const s2 = await sdk.Sandbox.connect("m1", { client });
+    st.starting = 3;
+    await s2.desktop.click(1, 2);
+    assert.deepEqual(desktopCalls().map((c) => c[0]), ["GET", "GET", "GET", "GET", "POST"]);
+    st.status = [409, { code: "desktop_not_running", detail: "stopped" }];
+    const n = desktopCalls().length;
+    await assert.rejects(s2.desktop.click(1, 2), sdk.DesktopNotRunningError);
+    assert.equal(desktopCalls().length - n, 1, "it waited again");
+  });
+
+  it("the wait gives up and the action reports", async () => {
+    const s2 = await sdk.Sandbox.connect("m1", { client });
+    s2.desktop.readyTimeoutMs = 300;
+    st.status = [409, { code: "desktop_not_running", detail: "stopped" }];
+    await assert.rejects(s2.desktop.click(1, 2), sdk.DesktopNotRunningError);
   });
 
   it("a desktop sandbox defaults to 2 GB", async () => {

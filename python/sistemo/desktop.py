@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence
 
 from ._client import _seg
-from .errors import APIError, DesktopActionError, InvalidArgumentError, NoDesktopError
+from .errors import APIError, DesktopActionError, DesktopNotRunningError, InvalidArgumentError, NoDesktopError
 
 if TYPE_CHECKING:  # pragma: no cover
     from .sandbox import Sandbox
@@ -121,8 +121,37 @@ def _mods(text: Optional[str]) -> List[str]:
 class Desktop:
     """The desktop of one sandbox."""
 
+    # How long the first action waits for a desktop that is still starting.
+    # Measured: it is up ~1.5 s after the machine is running.
+    READY_TIMEOUT = 30.0
+
     def __init__(self, sandbox: "Sandbox"):
         self._sb = sandbox
+        self._ready = False
+
+    def _wait_ready(self) -> None:
+        """Before the first action: wait for the desktop to come up.
+
+        A new desktop machine is running a moment before its desktop is, so the
+        first action would otherwise be refused with ``desktop_not_running``.
+        Waits once per Desktop; after the desktop has been seen running, a
+        ``DesktopNotRunningError`` means someone stopped it, and is raised at once.
+        """
+        if self._ready:
+            return
+        deadline = time.monotonic() + self.READY_TIMEOUT
+        while True:
+            try:
+                if self.status().running:
+                    break
+            except DesktopNotRunningError:
+                pass
+            except APIError:
+                break  # any other answer: the action reports it
+            if time.monotonic() >= deadline:
+                break  # let the action itself report it
+            time.sleep(0.25)
+        self._ready = True
 
     # ── the one call ───────────────────────────────────────────────────
     def act(self, actions: Sequence[dict], *, screenshot: Optional[str] = None,
@@ -140,6 +169,7 @@ class Desktop:
         """
         if isinstance(actions, dict):
             raise InvalidArgumentError("actions must be a list of actions, not one action")
+        self._wait_ready()
         body: dict = {"actions": list(actions)}
         if screenshot:
             body["screenshot"] = screenshot
@@ -223,6 +253,7 @@ class Desktop:
         """Open ``url`` in the desktop's browser."""
         if not isinstance(url, str) or not url or "\n" in url:
             raise InvalidArgumentError("url must be a non-empty single-line string")
+        self._wait_ready()
         r = self._sb.run(f"setsid chromium-desktop {shlex.quote(url)} >/dev/null 2>&1 < /dev/null &")
         if r.exit_code != 0:
             raise DesktopActionError(DesktopResult(True, 0, 0, (0, 0), 0, ActionError(0, r.stderr or "could not open the browser"), None))

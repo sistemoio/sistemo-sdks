@@ -2000,6 +2000,9 @@ const NOT_EXECUTED = "Not executed: an earlier computer action in this turn fail
 export class SandboxDesktop {
   /** @internal How `anthropic()` waits out a `wait` call; tests replace it. */
   static sleep: (ms: number) => Promise<void> = (ms) => sleep(ms);
+  /** How long the first action waits for a desktop that is still starting (it is up ~1.5 s after the machine). */
+  readyTimeoutMs = 30_000;
+  private ready = false;
 
   /** @internal */
   constructor(
@@ -2024,6 +2027,7 @@ export class SandboxDesktop {
     if (!Array.isArray(actions)) {
       throw new InvalidArgumentError("actions must be an array of actions, not one action");
     }
+    await this.waitReady();
     const body: Record<string, unknown> = { actions };
     if (opts.screenshot) body.screenshot = opts.screenshot;
     if (opts.region !== undefined) body.region = opts.region;
@@ -2033,6 +2037,27 @@ export class SandboxDesktop {
       ),
     );
     return toDesktopResult(rec);
+  }
+
+  /**
+   * Before the first action: wait for the desktop to come up. A new desktop
+   * machine is running a moment before its desktop is. Waits once; after the
+   * desktop has been seen running, `DesktopNotRunningError` means someone
+   * stopped it, and is thrown at once.
+   */
+  private async waitReady(): Promise<void> {
+    if (this.ready) return;
+    const deadline = Date.now() + this.readyTimeoutMs;
+    for (;;) {
+      try {
+        if ((await this.status()).running) break;
+      } catch (e) {
+        if (!(e instanceof DesktopNotRunningError)) break; // the action reports it
+      }
+      if (Date.now() >= deadline) break;
+      await sleep(250);
+    }
+    this.ready = true;
   }
 
   /** Whether the desktop runs, its size and the pointer. */
@@ -2113,6 +2138,7 @@ export class SandboxDesktop {
     if (typeof url !== "string" || !url || url.includes("\n")) {
       throw new InvalidArgumentError("url must be a non-empty single-line string");
     }
+    await this.waitReady();
     const r = await this.runScript(`setsid chromium-desktop ${shQuote(url)} >/dev/null 2>&1 < /dev/null &`);
     if (r.exitCode !== 0) {
       throw new DesktopActionError({
