@@ -391,6 +391,13 @@ sb.previews.revoke_all()
 
 ## Changelog
 
+### 0.4.1
+
+- `files.read(path)` on a file that is not UTF-8 raises `FileEncodingError`, the JS SDK's name for it. It is still a `UnicodeDecodeError` (and a `ValueError`), so existing `except` clauses keep working.
+- `files.download_dir` leaves nothing behind when it refuses an archive: every member is checked before anything is written, and a directory the call created is removed if unpacking fails part-way.
+- `retry_after` on an error is the API's `Retry-After` as sent; it was capped at 60, so a limit that resets in an hour read as a minute. The SDK still never sleeps more than 60 s on one retry.
+- The README notes that `dataclasses.asdict(link)` includes a preview link's token.
+
 ### 0.4.0
 
 - `sb.preview(port, expires_in=..., public=..., allow_cidrs=...)` returns a private, expiring HTTPS link to a port of a running sandbox; `sb.previews.list()`, `revoke()` and `revoke_all()` manage them. New errors: `PreviewLimitError`, `PublicPreviewRequiresPaymentError`, `PublicPreviewUnavailableError`. Preview links must be available on your account.

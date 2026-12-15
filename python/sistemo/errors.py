@@ -49,8 +49,9 @@ class APIError(SistemoError):
         #: ``start()`` returns the ``exec_id`` of a command that may well be
         #: running, and throwing that away would leave it unaddressable.
         self.body = body or {}
-        #: Seconds from ``Retry-After``, capped at 60. ``None`` when the header
-        #: was absent or unparseable.
+        #: Seconds from ``Retry-After``, as the API sent it (0.4.1: it was capped
+        #: at 60, so an hour read as a minute). The SDK itself never sleeps more
+        #: than 60 s on one retry. ``None`` when the header was absent or unparseable.
         self.retry_after = retry_after
         self._request_id = request_id
         #: Whether sending the identical request again later can succeed without
@@ -264,6 +265,27 @@ class TransferCancelled(TransferError):
 
 class FileChangedError(SistemoError):
     """The file kept changing while it was being read."""
+
+
+class FileEncodingError(SistemoError, UnicodeDecodeError):
+    """``files.read(path)`` (text) on a file that is not UTF-8 — read it with ``"bytes"``.
+
+    The JS SDK's error of the same name. It is also a ``UnicodeDecodeError`` (and
+    so a ``ValueError``), so code written against 0.4.0 and earlier, which raised
+    the bare ``UnicodeDecodeError``, keeps working.
+    """
+
+    def __init__(self, path: str, cause: UnicodeDecodeError):
+        UnicodeDecodeError.__init__(self, cause.encoding, cause.object, cause.start, cause.end, cause.reason)
+        self.path = path
+        self._message = f'{path} is not UTF-8 text (byte {cause.start}); read it with format="bytes"'
+
+    def __str__(self) -> str:
+        return self._message
+
+    def __reduce__(self):  # pickling keeps both halves
+        cause = UnicodeDecodeError(self.encoding, self.object, self.start, self.end, self.reason)
+        return (FileEncodingError, (self.path, cause))
 
 
 #: 409 ``machine_disk_full``, under the names file code looks for.

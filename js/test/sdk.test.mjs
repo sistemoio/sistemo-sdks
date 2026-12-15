@@ -617,7 +617,7 @@ describe("Client", () => {
     const t0 = Date.now();
     await assert.rejects(
       () => fast().request("GET", "/v1/volumes"),
-      (e) => e instanceof RateLimitError && e.retryAfter === 60, // still capped where it is shown
+      (e) => e instanceof RateLimitError && e.retryAfter === 3600, // as sent (0.4.1; it read 60 before)
     );
     assert.ok(Date.now() - t0 < 2000);
     assert.equal(sent("GET", "/v1/volumes"), 1);
@@ -1250,6 +1250,15 @@ describe("request id and Retry-After", () => {
     assert.ok(retryDelayMs(0, 10, 8000, err, () => 0.5) >= 5000);
     const bare = new APIError(503, "busy", "no_host_available", {});
     assert.ok(retryDelayMs(0, 10, 8000, bare, () => 0.5) < 1000, "no header: ordinary backoff");
+  });
+
+  it("one retry never sleeps more than a minute, whatever Retry-After says", () => {
+    // retryAfter is no longer capped (0.4.1), so the cap lives in retryDelayMs alone.
+    for (const err of [new RateLimitError(429, "slow", "rate_limited", {}, { retryAfter: 300 }),
+                       new APIError(503, "busy", "no_host_available", {}, { retryAfter: 300 })]) {
+      assert.ok(retryDelayMs(0, 10, 8000, err, () => 0.999) <= 60000);
+      assert.ok(retryDelayMs(0, 10, 8000, err, () => 0) >= 60000);
+    }
   });
 
   it("Retry-After is spread so refused callers do not return together", () => {

@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import os
 import shlex
+import shutil
 import tarfile
 import tempfile
 import urllib.parse
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, overload
 from ._client import Page, _seg
 from .errors import (
     FileChangedError,
+    FileEncodingError,
     FileExistsError,
     FileIntegrityError,
     FileNotFoundError,
@@ -207,7 +209,8 @@ class Files:
     def read(self, path: str, format: str = "text", *, expected_sha256: "str | None" = None) -> "str | bytes":
         """Read a whole file into memory, as UTF-8 text or with ``format="bytes"``.
 
-        Text that is not UTF-8 raises ``UnicodeDecodeError``; nothing is replaced.
+        Text that is not UTF-8 raises :class:`~sistemo.errors.FileEncodingError`
+        (also a ``UnicodeDecodeError``); nothing is replaced.
 
         A file that changes while it is read is read again from the start; one
         that keeps changing raises :class:`~sistemo.errors.FileChangedError`
@@ -225,7 +228,12 @@ class Files:
             raise FileChangedError(f"{path} kept changing while it was read")
         if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256.lower():
             raise FileIntegrityError(f"{path} does not have the expected sha256")
-        return data.decode("utf-8") if format == "text" else data
+        if format == "bytes":
+            return data
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise FileEncodingError(path, e) from e
 
     def _chunks(self, path: str) -> "Iterator[tuple[bytes, int]]":
         """Yield (verified bytes, file size); raises _Changed if the file changes."""
@@ -499,10 +507,18 @@ class Files:
                 digest = self.download(remote, archive)
             finally:
                 self._forget(remote)
+            # ⚠ A refusal must leave nothing behind (0.4.1): a directory this call
+            # created goes again; one that existed is never touched before the
+            # whole archive has been checked (see _unpack).
+            created = not os.path.exists(local_dir)
             try:
                 self._unpack(archive, local_dir, max_bytes)
-            except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as e:
-                raise SistemoError(f"refused to unpack the sandbox's archive: {e}") from e
+            except BaseException as e:
+                if created and os.path.isdir(local_dir):
+                    shutil.rmtree(local_dir, ignore_errors=True)
+                if isinstance(e, (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile)):
+                    raise SistemoError(f"refused to unpack the sandbox's archive: {e}") from e
+                raise
         return digest
 
     @staticmethod
@@ -517,6 +533,10 @@ class Files:
                     raise SistemoError(
                         f"refused to unpack the sandbox's archive: more than {max_bytes} bytes or {_DIR_ENTRIES} entries"
                     )
+                # The data filter's verdict on every member BEFORE anything is
+                # written, so a bad member late in the archive cannot leave the
+                # earlier ones extracted (raises tarfile.FilterError).
+                tarfile.data_filter(member, os.path.abspath(local_dir))
             os.makedirs(local_dir, exist_ok=True)
             tar.extractall(local_dir, filter="data")
 

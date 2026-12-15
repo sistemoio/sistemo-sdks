@@ -403,6 +403,7 @@ await sb.previews.revokeAll();
 - The package works with `require()` as well as `import` (a CommonJS build beside the ESM one); before, CommonJS projects got `ERR_REQUIRE_ESM`.
 - `sb.preview()` refuses an unknown option with `InvalidArgumentError` instead of ignoring it: `{ expires_in: 60 }` used to make a one-hour link. **Behaviour change:** a misspelt option now throws.
 - The types no longer need `lib: esnext` in your `tsconfig.json`: they bring the `Symbol.asyncDispose` declaration they use.
+- `retryAfter` on an error is the API's `Retry-After` as sent; it was capped at 60, so a limit that resets in an hour read as a minute. The SDK still never sleeps more than 60 s on one retry.
 
 ### 0.4.0
 

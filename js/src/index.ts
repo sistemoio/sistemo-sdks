@@ -80,7 +80,10 @@ export class APIError extends SistemoError {
    * that away would leave it unaddressable.
    */
   readonly body: Record<string, unknown>;
-  /** Seconds from `Retry-After`, capped at 60. */
+  /**
+   * Seconds from `Retry-After`, as the API sent it (0.4.1: it was capped at 60,
+   * so an hour read as a minute). The SDK never sleeps more than 60 s on one retry.
+   */
   readonly retryAfter?: number;
   /**
    * Whether sending the identical request again later can succeed without
@@ -661,7 +664,8 @@ export class Client {
       } catch {
         /* non-JSON error body */
       }
-      const retryAfter = parseRetryAfter(res.headers.get("Retry-After"));
+      // As sent (0.4.1): retryDelayMs caps each sleep at a minute itself.
+      const retryAfter = parseRetryAfter(res.headers.get("Retry-After"), Infinity);
       let requestId: string | undefined;
       if (body && typeof body.request_id === "string") requestId = body.request_id;
       if (!requestId) requestId = res.headers.get("X-Request-Id") ?? this.lastRequestId;
