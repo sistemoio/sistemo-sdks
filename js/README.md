@@ -6,7 +6,8 @@ Run AI agents and untrusted code in **real isolated Firecracker microVMs**
 npm install @sistemo/sdk
 ```
 
-Requires Node 18+ (uses the global `fetch`). Zero runtime dependencies.
+Requires Node 18+ (uses the global `fetch`). Zero runtime dependencies. Works with
+`import` and with `require` (0.4.1 and later).
 
 ## Quickstart (< 10 lines)
 
@@ -396,6 +397,12 @@ await sb.previews.revokeAll();
 - Open a link in a tab, not an iframe.
 
 ## Changelog
+
+### 0.4.1
+
+- The package works with `require()` as well as `import` (a CommonJS build beside the ESM one); before, CommonJS projects got `ERR_REQUIRE_ESM`.
+- `sb.preview()` refuses an unknown option with `InvalidArgumentError` instead of ignoring it: `{ expires_in: 60 }` used to make a one-hour link. **Behaviour change:** a misspelt option now throws.
+- The types no longer need `lib: esnext` in your `tsconfig.json`: they bring the `Symbol.asyncDispose` declaration they use.
 
 ### 0.4.0
 

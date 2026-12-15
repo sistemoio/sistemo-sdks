@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * Sistemo — run AI agents and untrusted code in real isolated microVMs.
  *
@@ -17,7 +18,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the API refuses generic library UAs with a 403.
 // Browsers ignore attempts to set User-Agent and send their own, so this is a
 // no-op there.
-const USER_AGENT = "@sistemo/sdk/0.4.0";
+const USER_AGENT = "@sistemo/sdk/0.4.1";
 
 /** One page of command output: the most the API gives in one answer. */
 const OUTPUT_PAGE = 1 << 20;
@@ -1737,6 +1738,8 @@ export interface PreviewOptions {
   allowCidrs?: string[];
 }
 
+const PREVIEW_OPTION_KEYS = ["expiresIn", "public", "allowCidrs"];
+
 export type PreviewPage = Preview[] & { nextCursor: string | null };
 
 interface PreviewRecord {
@@ -1993,6 +1996,15 @@ export class Sandbox {
    */
   async preview(port: number, opts: PreviewOptions = {}): Promise<Preview> {
     checkPort(port);
+    // ⚠ Unknown keys are refused, not ignored (0.4.1): `{ expires_in: 60 }` from
+    // plain JS used to make a one-hour link, and a misspelt `allowCidrs` an open
+    // one — a typo must not widen a link's exposure. TypeScript callers already
+    // get this from the type.
+    const unknown = Object.keys(opts ?? {}).filter((k) => !PREVIEW_OPTION_KEYS.includes(k));
+    if (unknown.length > 0) {
+      throw new InvalidArgumentError(
+        `unknown preview option ${unknown.map((k) => JSON.stringify(k)).join(", ")} — use ${PREVIEW_OPTION_KEYS.join(", ")}`);
+    }
     const expiresIn = opts.expiresIn ?? 3600;
     if (typeof expiresIn !== "number" || !Number.isInteger(expiresIn) || expiresIn < 60 || expiresIn > 86400) {
       throw new InvalidArgumentError(`expiresIn must be 60 to 86400 seconds (got ${JSON.stringify(opts.expiresIn)})`);

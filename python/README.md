@@ -373,6 +373,8 @@ sb.previews.revoke_all()
 - The token is shown **once**, in the link `preview()` returns, and opens HTTP to
   that one port — nothing else in the sandbox. In `url` it sits after `#`, which a
   browser never sends to a server.
+- `repr(link)` and `str(link)` never show the token or the URL that carries it. ⚠ `dataclasses.asdict(link)`
+  does: it serializes every field, the token included. Keep its output out of logs.
 - A link stops working when it expires, when you revoke it, and when the sandbox
   stops. A restarted sandbox needs a new link.
 - A sandbox may have 20 open links, on at most 5 ports (`PreviewLimitError`).
