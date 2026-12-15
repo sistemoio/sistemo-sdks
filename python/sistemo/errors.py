@@ -130,6 +130,27 @@ class PreviewLimitError(APIError):
     links on its most ports (5). Revoke one with ``sb.previews.revoke(...)``."""
 
 
+class DesktopNotRunningError(APIError):
+    """409 `desktop_not_running` — the sandbox's desktop is not running. A desktop
+    sandbox starts it at boot; one stopped by hand is started again with
+    ``sb.run("systemctl start sistemo-desktop")``."""
+
+
+class NoDesktopError(APIError):
+    """501 from a desktop call — this sandbox has no desktop. Create it with
+    ``Sandbox(stack="desktop")``."""
+
+
+class DesktopActionError(SistemoError):
+    """A desktop helper's action failed on the machine. ``result`` says which
+    action (``result.error.action``) and how many ran before it."""
+
+    def __init__(self, result):
+        self.result = result
+        err = result.error
+        super().__init__(f"action {err.action} failed: {err.message}" if err else "a desktop action failed")
+
+
 class NotFoundError(APIError):
     """404 — the resource does not exist (or isn't yours)."""
 
@@ -346,6 +367,8 @@ def api_error(
             return MachineNotRunningError(status, detail, code, body, **kw)
         if code == "preview_limit":
             return PreviewLimitError(status, detail, code, body, **kw)
+        if code == "desktop_not_running":
+            return DesktopNotRunningError(status, detail, code, body, **kw)
         # exec_id_in_use / conflict: a plain APIError — nothing started.
     if status == 501:
         return AsyncExecUnsupportedError(status, detail, code, body, **kw)

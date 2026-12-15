@@ -1,0 +1,191 @@
+// sb.desktop against a local mock of the desktop routes.
+import { describe, it, before, after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import * as sdk from "../dist/index.js";
+
+const PNG = Buffer.from("\x89PNG-fake", "latin1");
+const PNG64 = PNG.toString("base64");
+let st;
+const reset = () => { st = { calls: [], failAt: null, status: null }; };
+reset();
+
+const server = http.createServer((req, res) => {
+  let raw = "";
+  req.on("data", (c) => (raw += c));
+  req.on("end", () => {
+    const body = raw ? JSON.parse(raw) : {};
+    st.calls.push([req.method, req.url, body]);
+    const send = (status, b) => {
+      const out = b === undefined ? "" : JSON.stringify(b);
+      res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(out) });
+      res.end(out);
+    };
+    if (req.url === "/v1/machines" && req.method === "POST") return send(201, { id: "m1", state: "running", memory_mb: body.memory_mb });
+    if (req.url === "/v1/machines/m1" && req.method === "GET") return send(200, { id: "m1", state: "running" });
+    if (req.url.startsWith("/v1/machines/m1/desktop")) {
+      if (st.status) return send(st.status[0], st.status[1]);
+      const acts = body.actions ?? [];
+      let cursor = { x: 0, y: 0 };
+      for (const a of acts) if ("x" in a) cursor = { x: a.x, y: a.y };
+      const r = { running: true, width: 1280, height: 800, cursor, executed: acts.length, error: null, screenshot: null };
+      if (st.failAt !== null && st.failAt < acts.length) {
+        r.executed = st.failAt;
+        r.error = { action: st.failAt, message: `action ${st.failAt}: X connection lost` };
+      } else if (body.screenshot) {
+        r.screenshot = { format: body.screenshot, width: 1280, height: 800, data: PNG64 };
+      }
+      return send(200, r);
+    }
+    send(404, { code: "not_found", detail: "no route" });
+  });
+});
+
+const desktopCalls = () => st.calls.filter((c) => c[1].includes("/desktop"));
+
+describe("desktop", () => {
+  let client, sb;
+  before(() => new Promise((r) => server.listen(0, "127.0.0.1", r)));
+  after(() => { server.closeAllConnections(); server.close(); });
+  beforeEach(async () => {
+    reset();
+    client = new sdk.Client({ apiKey: "k", baseUrl: `http://127.0.0.1:${server.address().port}`, retryBackoffMs: 1 });
+    sb = await sdk.Sandbox.connect("m1", { client });
+  });
+
+  it("act sends the batch and returns the result", async () => {
+    const r = await sb.desktop.act([{ type: "click", x: 5, y: 6 }, { type: "key", keys: "Return" }],
+      { screenshot: "png", region: [0, 0, 640, 400] });
+    const [method, url, body] = desktopCalls().at(-1);
+    assert.deepEqual([method, url], ["POST", "/v1/machines/m1/desktop/actions"]);
+    assert.deepEqual(body, { actions: [{ type: "click", x: 5, y: 6 }, { type: "key", keys: "Return" }],
+      screenshot: "png", region: [0, 0, 640, 400] });
+    assert.deepEqual([r.executed, r.cursor, r.error], [2, { x: 5, y: 6 }, null]);
+    assert.deepEqual(Buffer.from(r.screenshot.data), PNG);
+    assert.equal(r.screenshot.base64, PNG64);
+  });
+
+  it("a failed action is a result, not an exception", async () => {
+    st.failAt = 1;
+    const r = await sb.desktop.act([{ type: "move", x: 1, y: 1 }, { type: "type", text: "x" }]);
+    assert.deepEqual([r.executed, r.error.action], [1, 1]);
+  });
+
+  it("is never retried", async () => {
+    st.status = [503, { code: "unavailable", detail: "could not confirm the actions ran" }];
+    await assert.rejects(sb.desktop.act([{ type: "click" }]), sdk.APIError);
+    assert.equal(desktopCalls().length, 1, "a desktop call was sent twice");
+  });
+
+  it("maps errors", async () => {
+    st.status = [501, { code: "not_implemented", detail: "this machine has no desktop" }];
+    await assert.rejects(sb.desktop.status(), sdk.NoDesktopError);
+    st.status = [409, { code: "desktop_not_running", detail: "start it" }];
+    await assert.rejects(sb.desktop.act([]), sdk.DesktopNotRunningError);
+    await assert.rejects(sb.desktop.act({ type: "click" }), sdk.InvalidArgumentError);
+  });
+
+  it("helpers", async () => {
+    assert.deepEqual(Buffer.from((await sb.desktop.screenshot()).data), PNG);
+    await sb.desktop.click(10, 20, { modifiers: ["shift"] });
+    assert.deepEqual(desktopCalls().at(-1)[2].actions,
+      [{ type: "click", button: "left", count: 1, x: 10, y: 20, modifiers: ["shift"] }]);
+    await sb.desktop.key("ctrl+Enter");
+    assert.deepEqual(desktopCalls().at(-1)[2].actions, [{ type: "key", keys: "ctrl+Return", repeat: 1 }]);
+    await sb.desktop.scroll(-3);
+    assert.deepEqual(desktopCalls().at(-1)[2].actions, [{ type: "scroll", dy: -3 }]);
+    st.failAt = 0;
+    await assert.rejects(sb.desktop.type("hello"), (e) => e instanceof sdk.DesktopActionError && e.result.error.action === 0);
+  });
+
+  it("open quotes the url", async () => {
+    const seen = [];
+    sb.run = async (script) => { seen.push(script); return { exitCode: 0, stderr: "" }; };
+    // The desktop holds the sandbox's run through a closure, so swap that.
+    const d = new sdk.SandboxDesktop(client, () => "m1", (s) => sb.run(s));
+    await d.open("https://example.com/?a=1&b=$(id);rm -rf /'x");
+    assert.ok(seen[0].includes(`'https://example.com/?a=1&b=$(id);rm -rf /'\\''x'`), seen[0]);
+  });
+
+  it("anthropic: a toolset turn", async () => {
+    const blocks = [
+      { type: "tool_use", id: "t1", name: "left_click", toolset_name: "computer", input: { coordinate: [5, 6] } },
+      { type: "tool_use", id: "t2", name: "type", toolset_name: "computer", input: { text: "hi" } },
+      { type: "tool_use", id: "t3", name: "key", toolset_name: "computer", input: { text: "ctrl+Enter" } },
+      { type: "tool_use", id: "t4", name: "screenshot", toolset_name: "computer", input: {} },
+      { type: "tool_use", id: "t5", name: "cursor_position", toolset_name: "computer", input: {} },
+      { type: "tool_use", id: "other", name: "bash", input: { command: "ls" }, toolset_name: "shell" },
+    ];
+    const out = await sb.desktop.anthropic(blocks);
+    assert.deepEqual(out.map((r) => r.tool_use_id), ["t1", "t2", "t3", "t4", "t5"]);
+    assert.ok(out.every((r) => r.toolset_name === "computer"));
+    assert.equal(out[3].content[0].source.data, PNG64);
+    assert.equal(out[4].content[0].text, "X=0, Y=0");
+    const calls = desktopCalls();
+    assert.equal(calls.length, 2, "one call up to the screenshot, one for the rest");
+    assert.deepEqual(calls[0][2].actions, [
+      { type: "click", button: "left", count: 1, x: 5, y: 6 },
+      { type: "type", text: "hi" },
+      { type: "key", keys: "ctrl+Return" },
+    ]);
+    assert.equal(calls[0][2].screenshot, "png");
+  });
+
+  it("anthropic: stops at the first failure and answers every block", async () => {
+    st.failAt = 1;
+    const out = await sb.desktop.anthropic([
+      { id: "a", name: "mouse_move", input: { coordinate: [1, 1] } },
+      { id: "b", name: "type", input: { text: "x" } },
+      { id: "c", name: "key", input: { text: "Return" } },
+      { id: "d", name: "screenshot", input: {} },
+    ]);
+    assert.deepEqual(out.map((r) => r.tool_use_id), ["a", "b", "c", "d"]);
+    assert.equal(out[0].is_error, undefined);
+    assert.equal(out[1].is_error, true);
+    assert.match(out[1].content[0].text, /X connection lost/);
+    for (const r of out.slice(2)) {
+      assert.equal(r.is_error, true);
+      assert.match(r.content[0].text, /Not executed/);
+    }
+  });
+
+  it("anthropic: the single computer tool", async () => {
+    const out = await sb.desktop.anthropic([
+      { id: "x", name: "computer", input: { action: "scroll", coordinate: [3, 4], scroll_direction: "up", scroll_amount: 2 } },
+      { id: "y", name: "computer", input: { action: "zoom", region: [0, 0, 100, 50] } },
+    ]);
+    const call = desktopCalls().at(-1)[2];
+    assert.deepEqual(call.actions, [{ type: "scroll", x: 3, y: 4, dy: -2 }]);
+    assert.deepEqual(call.region, [0, 0, 100, 50]);
+    assert.equal(out[0].toolset_name, undefined);
+    assert.equal(out[1].content[0].type, "image");
+  });
+
+  it("openai: a computer_call", async () => {
+    const out = await sb.desktop.openai({ type: "computer_call", call_id: "c1", actions: [
+      { type: "click", button: "left", x: 10, y: 20, keys: ["CTRL"] },
+      { type: "keypress", keys: ["CTRL", "A"] },
+      { type: "scroll", x: 5, y: 5, scroll_x: 0, scroll_y: -250 },
+      { type: "type", text: "hi" },
+      { type: "screenshot" },
+    ] });
+    assert.deepEqual(desktopCalls().at(-1)[2].actions, [
+      { type: "click", button: "left", x: 10, y: 20, modifiers: ["ctrl"] },
+      { type: "key", keys: "ctrl+a" },
+      { type: "scroll", x: 5, y: 5, dy: -2 },
+      { type: "type", text: "hi" },
+    ]);
+    assert.equal(out.type, "computer_call_output");
+    assert.equal(out.call_id, "c1");
+    assert.equal(out.output.image_url, "data:image/png;base64," + PNG64);
+  });
+
+  it("a desktop sandbox defaults to 2 GB", async () => {
+    for (const [opts, want] of [[{ stack: "desktop" }, 2048], [{}, 1024], [{ stack: "desktop", memoryMb: 4096 }, 4096]]) {
+      reset();
+      await sdk.Sandbox.create({ client, ...opts });
+      const create = st.calls.filter((c) => c[0] === "POST" && c[1] === "/v1/machines").at(-1);
+      assert.equal(create[2].memory_mb, want, JSON.stringify(opts));
+    }
+  });
+});

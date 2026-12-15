@@ -1,6 +1,6 @@
 {
   "name": "@sistemo/sdk",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Run AI agents and untrusted code in real isolated microVMs.",
   "license": "Apache-2.0",
   "author": "Sistemo",
@@ -33,7 +33,7 @@
   "scripts": {
     "build": "npm run clean && tsc -p tsconfig.json && tsc -p tsconfig.cjs.json && node -e \"require('fs').writeFileSync('dist/cjs/package.json', '{\\\"type\\\":\\\"commonjs\\\"}')\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test test/sdk.test.mjs test/async-exec.test.mjs test/close.test.mjs test/paths.test.mjs test/error-names.test.mjs test/files.test.mjs test/previews.test.mjs test/package.test.mjs",
+    "test": "npm run build && node --test test/sdk.test.mjs test/async-exec.test.mjs test/close.test.mjs test/paths.test.mjs test/error-names.test.mjs test/files.test.mjs test/previews.test.mjs test/package.test.mjs test/desktop.test.mjs",
     "prepublishOnly": "npm run build && npm test",
     "clean": "rm -rf dist"
   },

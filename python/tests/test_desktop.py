@@ -1,0 +1,239 @@
+"""sb.desktop against a local mock of the desktop routes."""
+
+from __future__ import annotations
+
+import base64
+import json
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from sistemo import (
+    APIError,
+    Client,
+    DesktopActionError,
+    DesktopNotRunningError,
+    NoDesktopError,
+    Sandbox,
+)
+
+PNG = b"\x89PNG-fake"
+
+
+class State:
+    def __init__(self):
+        self.calls: list[tuple[str, str, dict]] = []
+        self.fail_at = None  # index of the action that fails
+        self.status = None  # (code, body) to answer instead
+
+
+ST = State()
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def out(self, status, body=None):
+        raw = json.dumps(body).encode() if body is not None else b""
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def handle_any(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+        ST.calls.append((self.command, self.path, body))
+        if self.path == "/v1/machines" and self.command == "POST":
+            return self.out(201, {"id": "m1", "state": "running", "memory_mb": body.get("memory_mb")})
+        if self.path == "/v1/machines/m1" and self.command == "GET":
+            return self.out(200, {"id": "m1", "state": "running"})
+        if self.path.startswith("/v1/machines/m1/desktop"):
+            if ST.status:
+                return self.out(*ST.status)
+            acts = body.get("actions") or []
+            cur = {"x": 0, "y": 0}
+            for a in acts:
+                if "x" in a:
+                    cur = {"x": a["x"], "y": a["y"]}
+            res = {"running": True, "width": 1280, "height": 800, "cursor": cur,
+                   "executed": len(acts), "error": None, "screenshot": None}
+            if ST.fail_at is not None and ST.fail_at < len(acts):
+                res["executed"] = ST.fail_at
+                res["error"] = {"action": ST.fail_at, "message": f"action {ST.fail_at}: X connection lost"}
+            elif body.get("screenshot"):
+                res["screenshot"] = {"format": body["screenshot"], "width": 1280, "height": 800,
+                                     "data": base64.b64encode(PNG).decode()}
+            return self.out(200, res)
+        return self.out(404, {"code": "not_found", "detail": "no route"})
+
+    do_GET = do_POST = do_DELETE = handle_any
+
+
+def desktop_calls():
+    return [c for c in ST.calls if "/desktop" in c[1]]
+
+
+class DesktopTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        cls.srv.daemon_threads = True
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def setUp(self):
+        ST.__init__()
+        self.c = Client(api_key="k", base_url=f"http://127.0.0.1:{self.srv.server_port}", retry_backoff=0.001, timeout=10)
+        self.addCleanup(self.c.close)
+        self.sb = Sandbox.connect("m1", client=self.c)
+
+    # ── the one call ───────────────────────────────────────────────────
+    def test_act_sends_the_batch_and_returns_the_result(self):
+        r = self.sb.desktop.act([{"type": "click", "x": 5, "y": 6}, {"type": "key", "keys": "Return"}],
+                                screenshot="png", region=[0, 0, 640, 400])
+        method, path, body = desktop_calls()[-1]
+        self.assertEqual((method, path), ("POST", "/v1/machines/m1/desktop/actions"))
+        self.assertEqual(body, {"actions": [{"type": "click", "x": 5, "y": 6}, {"type": "key", "keys": "Return"}],
+                                "screenshot": "png", "region": [0, 0, 640, 400]})
+        self.assertEqual((r.executed, r.cursor, r.error), (2, (5, 6), None))
+        self.assertEqual(r.screenshot.data, PNG)
+        self.assertNotIn("PNG", repr(r.screenshot))
+
+    def test_a_failed_action_is_a_result_not_an_exception(self):
+        ST.fail_at = 1
+        r = self.sb.desktop.act([{"type": "move", "x": 1, "y": 1}, {"type": "type", "text": "x"}])
+        self.assertEqual((r.executed, r.error.action), (1, 1))
+
+    def test_never_retried(self):
+        ST.status = (503, {"code": "unavailable", "detail": "could not confirm the actions ran"})
+        with self.assertRaises(APIError):
+            self.sb.desktop.act([{"type": "click"}])
+        self.assertEqual(len(desktop_calls()), 1, "a desktop call was sent twice")
+
+    def test_errors(self):
+        ST.status = (501, {"code": "not_implemented", "detail": "this machine has no desktop"})
+        with self.assertRaises(NoDesktopError):
+            self.sb.desktop.status()
+        ST.status = (409, {"code": "desktop_not_running", "detail": "start it"})
+        with self.assertRaises(DesktopNotRunningError):
+            self.sb.desktop.act([])
+        with self.assertRaises(Exception):
+            self.sb.desktop.act({"type": "click"})  # one action, not a list
+
+    # ── helpers ────────────────────────────────────────────────────────
+    def test_helpers(self):
+        self.assertEqual(self.sb.desktop.screenshot().data, PNG)
+        self.sb.desktop.click(10, 20, modifiers=["shift"])
+        self.assertEqual(desktop_calls()[-1][2]["actions"],
+                         [{"type": "click", "button": "left", "count": 1, "x": 10, "y": 20, "modifiers": ["shift"]}])
+        self.sb.desktop.key("ctrl+Enter")
+        self.assertEqual(desktop_calls()[-1][2]["actions"], [{"type": "key", "keys": "ctrl+Return", "repeat": 1}])
+        self.sb.desktop.scroll(-3)
+        self.assertEqual(desktop_calls()[-1][2]["actions"], [{"type": "scroll", "dy": -3}])
+        ST.fail_at = 0
+        with self.assertRaises(DesktopActionError) as e:
+            self.sb.desktop.type("hello")
+        self.assertEqual(e.exception.result.error.action, 0)
+
+    def test_open_quotes_the_url(self):
+        seen = []
+
+        class R:
+            exit_code, stderr = 0, ""
+
+        self.sb.run = lambda script: seen.append(script) or R()
+        self.sb.desktop.open("https://example.com/?a=1&b=$(id);rm -rf /")
+        self.assertIn("'https://example.com/?a=1&b=$(id);rm -rf /'", seen[0])
+
+    # ── Anthropic ──────────────────────────────────────────────────────
+    def test_anthropic_toolset_turn(self):
+        blocks = [
+            {"type": "tool_use", "id": "t1", "name": "left_click", "toolset_name": "computer", "input": {"coordinate": [5, 6]}},
+            {"type": "tool_use", "id": "t2", "name": "type", "toolset_name": "computer", "input": {"text": "hi"}},
+            {"type": "tool_use", "id": "t3", "name": "key", "toolset_name": "computer", "input": {"text": "ctrl+Enter"}},
+            {"type": "tool_use", "id": "t4", "name": "screenshot", "toolset_name": "computer", "input": {}},
+            {"type": "tool_use", "id": "t5", "name": "cursor_position", "toolset_name": "computer", "input": {}},
+            {"type": "tool_use", "id": "other", "name": "bash", "input": {"command": "ls"}, "toolset_name": "shell"},
+        ]
+        out = self.sb.desktop.anthropic(blocks)
+        self.assertEqual([r["tool_use_id"] for r in out], ["t1", "t2", "t3", "t4", "t5"])
+        self.assertTrue(all(r["toolset_name"] == "computer" for r in out))
+        self.assertEqual(out[3]["content"][0]["source"]["data"], base64.b64encode(PNG).decode())
+        self.assertEqual(out[4]["content"][0]["text"], "X=0, Y=0")
+        calls = desktop_calls()
+        self.assertEqual(len(calls), 2, "one call up to the screenshot, one for the rest")
+        self.assertEqual(calls[0][2]["actions"], [
+            {"type": "click", "button": "left", "count": 1, "x": 5, "y": 6},
+            {"type": "type", "text": "hi"},
+            {"type": "key", "keys": "ctrl+Return"},
+        ])
+        self.assertEqual(calls[0][2]["screenshot"], "png")
+
+    def test_anthropic_stops_at_the_first_failure_and_answers_every_block(self):
+        ST.fail_at = 1
+        blocks = [
+            {"id": "a", "name": "mouse_move", "input": {"coordinate": [1, 1]}},
+            {"id": "b", "name": "type", "input": {"text": "x"}},
+            {"id": "c", "name": "key", "input": {"text": "Return"}},
+            {"id": "d", "name": "screenshot", "input": {}},
+        ]
+        out = self.sb.desktop.anthropic(blocks)
+        self.assertEqual([r["tool_use_id"] for r in out], ["a", "b", "c", "d"])
+        self.assertNotIn("is_error", out[0])
+        self.assertTrue(out[1]["is_error"])
+        self.assertIn("X connection lost", out[1]["content"][0]["text"])
+        for r in out[2:]:
+            self.assertTrue(r["is_error"])
+            self.assertIn("Not executed", r["content"][0]["text"])
+
+    def test_anthropic_single_computer_tool(self):
+        out = self.sb.desktop.anthropic([
+            {"id": "x", "name": "computer", "input": {"action": "scroll", "coordinate": [3, 4],
+                                                       "scroll_direction": "up", "scroll_amount": 2}},
+            {"id": "y", "name": "computer", "input": {"action": "zoom", "region": [0, 0, 100, 50]}},
+        ])
+        call = desktop_calls()[-1][2]
+        self.assertEqual(call["actions"], [{"type": "scroll", "x": 3, "y": 4, "dy": -2}])
+        self.assertEqual(call["region"], [0, 0, 100, 50])
+        self.assertNotIn("toolset_name", out[0])
+        self.assertEqual(out[1]["content"][0]["type"], "image")
+
+    # ── OpenAI ─────────────────────────────────────────────────────────
+    def test_openai_call(self):
+        out = self.sb.desktop.openai({"type": "computer_call", "call_id": "c1", "actions": [
+            {"type": "click", "button": "left", "x": 10, "y": 20, "keys": ["CTRL"]},
+            {"type": "keypress", "keys": ["CTRL", "A"]},
+            {"type": "scroll", "x": 5, "y": 5, "scroll_x": 0, "scroll_y": -250},
+            {"type": "type", "text": "hi"},
+            {"type": "screenshot"},
+        ]})
+        self.assertEqual(desktop_calls()[-1][2]["actions"], [
+            {"type": "click", "button": "left", "x": 10, "y": 20, "modifiers": ["ctrl"]},
+            {"type": "key", "keys": "ctrl+a"},
+            {"type": "scroll", "x": 5, "y": 5, "dy": -2},
+            {"type": "type", "text": "hi"},
+        ])
+        self.assertEqual(out["type"], "computer_call_output")
+        self.assertEqual(out["call_id"], "c1")
+        self.assertEqual(out["output"]["image_url"], "data:image/png;base64," + base64.b64encode(PNG).decode())
+
+    # ── create ─────────────────────────────────────────────────────────
+    def test_desktop_sandbox_defaults_to_2_gb(self):
+        for kw, want in (({"stack": "desktop"}, 2048), ({}, 1024), ({"stack": "desktop", "memory_mb": 4096}, 4096)):
+            ST.__init__()
+            Sandbox(client=self.c, **kw)
+            create = [c for c in ST.calls if c[:2] == ("POST", "/v1/machines")][-1]
+            self.assertEqual(create[2]["memory_mb"], want, kw)
+
+
+if __name__ == "__main__":
+    unittest.main()
