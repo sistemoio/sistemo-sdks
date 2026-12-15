@@ -373,6 +373,8 @@ sb.previews.revoke_all()
 - The token is shown **once**, in the link `preview()` returns, and opens HTTP to
   that one port — nothing else in the sandbox. In `url` it sits after `#`, which a
   browser never sends to a server.
+- `repr(link)` and `str(link)` never show the token or the URL that carries it. ⚠ `dataclasses.asdict(link)`
+  does: it serializes every field, the token included. Keep its output out of logs.
 - A link stops working when it expires, when you revoke it, and when the sandbox
   stops. A restarted sandbox needs a new link.
 - A sandbox may have 20 open links, on at most 5 ports (`PreviewLimitError`).
@@ -388,6 +390,13 @@ sb.previews.revoke_all()
 - Open a link in a tab, not an iframe.
 
 ## Changelog
+
+### 0.4.1
+
+- `files.read(path)` on a file that is not UTF-8 raises `FileEncodingError`, the JS SDK's name for it. It is still a `UnicodeDecodeError` (and a `ValueError`), so existing `except` clauses keep working.
+- `files.download_dir` leaves nothing behind when it refuses an archive: every member is checked before anything is written, and a directory the call created is removed if unpacking fails part-way.
+- `retry_after` on an error is the API's `Retry-After` as sent; it was capped at 60, so a limit that resets in an hour read as a minute. The SDK still never sleeps more than 60 s on one retry.
+- The README notes that `dataclasses.asdict(link)` includes a preview link's token.
 
 ### 0.4.0
 

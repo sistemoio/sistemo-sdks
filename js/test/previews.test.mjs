@@ -132,6 +132,16 @@ describe("previews", () => {
     assert.equal(st.calls.length, n);
   });
 
+  it("refuses an unknown option instead of ignoring it", async () => {
+    for (const bad of [{ expires_in: 60 }, { allow_cidrs: ["203.0.113.0/24"] }, { expiresIn: 60, publik: true }]) {
+      await assert.rejects(sb.preview(3000, bad), (e) => e instanceof sdk.InvalidArgumentError &&
+        e.message.includes("unknown preview option"), JSON.stringify(bad));
+    }
+    assert.ok(!st.calls.some((c) => c[0] === "POST"), "a refused option must not reach the API");
+    await sb.preview(3000, { expiresIn: 60, public: false, allowCidrs: [] });
+    assert.equal(st.calls.filter((c) => c[0] === "POST").length, 1);
+  });
+
   it("has no getHost: a bare host name opens nothing without the token", () => {
     assert.equal(sb.getHost, undefined);
   });

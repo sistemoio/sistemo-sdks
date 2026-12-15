@@ -828,8 +828,17 @@ class SDKTest(unittest.TestCase):
         with self.assertRaises(RateLimitError) as cm:
             c.request("GET", "/v1/volumes")
         self.assertLess(time.monotonic() - t0, 2.0)
-        self.assertEqual(cm.exception.retry_after, 60.0)  # still capped where it is shown
+        # As the API sent it (0.4.1; it read 60.0 before — "an hour" shown as "a minute").
+        self.assertEqual(cm.exception.retry_after, 3600.0)
         self.assertEqual(self._sent("GET", "/v1/volumes"), 1)
+
+    def test_one_retry_never_sleeps_more_than_a_minute(self) -> None:
+        # retry_after is no longer capped, so the cap lives in retry_delay alone.
+        from sistemo._client import retry_delay
+        for status, cls in ((429, RateLimitError), (503, APIError)):
+            err = cls(status, "x", retry_after=300.0)
+            self.assertLessEqual(retry_delay(0, 0.5, 8.0, err, rng=lambda: 1.0), 60.0)
+            self.assertGreaterEqual(retry_delay(0, 0.5, 8.0, err, rng=lambda: 0.0), 60.0)
 
     def test_a_429_within_the_wait_is_still_waited(self) -> None:
         # Counter-guard: a short Retry-After is not mistaken for a long one.

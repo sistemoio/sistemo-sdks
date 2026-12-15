@@ -458,7 +458,8 @@ class Client:
             code = parsed.get("code")
         except Exception:
             parsed = None
-        retry_after = parse_retry_after(resp_headers.get("Retry-After") if resp_headers else None)
+        # As sent (0.4.1): retry_delay caps each sleep at a minute itself.
+        retry_after = parse_retry_after(resp_headers.get("Retry-After") if resp_headers else None, cap=None)
         request_id = None
         if isinstance(parsed, dict):
             request_id = parsed.get("request_id")

@@ -417,6 +417,8 @@ class FilesTest(unittest.TestCase):
             with self.assertRaises(sistemo.SistemoError, msg=name):
                 self.f.download_dir("/d", os.path.join(base, "a/b"))
             self.assertFalse([f for _, _, fs in os.walk(base) for f in fs], name)
+            # 0.4.1: and no directory it made either (audit run 27: an empty one stayed).
+            self.assertEqual(os.listdir(base), [], name)
 
     def serve_archive(self, data):
         def run(script, timeout=0):
@@ -447,6 +449,59 @@ class FilesTest(unittest.TestCase):
                 self.f.download_dir("/d", os.path.join(base, "out"))
         self.assertEqual(os.listdir(base), [])
 
+    def test_a_refused_archive_leaves_an_existing_directory_as_it_was(self):
+        # A good member first, a bad one last: the data filter's verdict is taken
+        # on every member before anything is written, so not even the good one lands.
+        base = self.tmp()
+        out = os.path.join(base, "out")
+        os.makedirs(out)
+        with open(os.path.join(out, "mine"), "w") as f:
+            f.write("keep")
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            good = tarfile.TarInfo("good.txt")
+            good.size = 2
+            tar.addfile(good, io.BytesIO(b"ok"))
+            bad = tarfile.TarInfo("evil")
+            bad.type, bad.linkname = tarfile.SYMTYPE, "/etc/passwd"
+            tar.addfile(bad)
+        self.serve_archive(buf.getvalue())
+        with self.assertRaises(sistemo.SistemoError):
+            self.f.download_dir("/d", out)
+        self.assertEqual(sorted(os.listdir(out)), ["mine"])
+        with open(os.path.join(out, "mine")) as f:
+            self.assertEqual(f.read(), "keep")
+        # Counter-guard: a clean archive still lands.
+        clean = io.BytesIO()
+        with tarfile.open(fileobj=clean, mode="w:gz") as tar:
+            tar.addfile(good, io.BytesIO(b"ok"))
+        self.serve_archive(clean.getvalue())
+        self.f.download_dir("/d", os.path.join(base, "fresh"))
+        self.assertEqual(os.listdir(os.path.join(base, "fresh")), ["good.txt"])
+
+    def test_a_failure_while_unpacking_removes_the_directory_it_made(self):
+        # After every member passed the checks the write itself can still fail
+        # (a full disk): the directory this call made goes with it.
+        base = self.tmp()
+        clean = io.BytesIO()
+        with tarfile.open(fileobj=clean, mode="w:gz") as tar:
+            m = tarfile.TarInfo("a.txt")
+            m.size = 1
+            tar.addfile(m, io.BytesIO(b"a"))
+        self.serve_archive(clean.getvalue())
+        real = tarfile.TarFile.extractall
+
+        def half_then_full(tf, path, *a, **kw):
+            with open(os.path.join(path, "partial"), "w") as f:
+                f.write("x")
+            raise OSError(28, "No space left on device")
+
+        tarfile.TarFile.extractall = half_then_full
+        self.addCleanup(setattr, tarfile.TarFile, "extractall", real)
+        with self.assertRaises(OSError):
+            self.f.download_dir("/d", os.path.join(base, "new"))
+        self.assertEqual(os.listdir(base), [])
+
     def test_missing_parents_are_created(self):
         ST.missing_dir = "/new/"
         self.f.write("/new/deep/a", b"1")
@@ -472,8 +527,13 @@ class FilesTest(unittest.TestCase):
 
     def test_text_is_never_repaired(self):
         self.f.write("/bin", b"\xff\x00")
-        with self.assertRaises(UnicodeDecodeError):
+        with self.assertRaises(sistemo.FileEncodingError) as cm:
             self.f.read("/bin")
+        # 0.4.1: the JS SDK's error, and still the UnicodeDecodeError (a ValueError) it was.
+        self.assertIsInstance(cm.exception, UnicodeDecodeError)
+        self.assertIsInstance(cm.exception, sistemo.SistemoError)
+        self.assertIn('format="bytes"', str(cm.exception))
+        self.assertEqual((cm.exception.path, cm.exception.start), ("/bin", 0))
         with self.assertRaises(sistemo.InvalidArgumentError):
             self.f.read("/bin", format="stream")
 
