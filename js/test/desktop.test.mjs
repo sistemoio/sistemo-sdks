@@ -253,6 +253,28 @@ describe("desktop", () => {
     assert.equal(runWith("sleep 3").status, 0); // started and still running
   });
 
+  it("open can reuse the tab", async () => {
+    let ran = [];
+    let focus = 0;
+    const d = new sdk.SandboxDesktop(client, () => "m1", async (x) => {
+      ran.push(x);
+      return { exitCode: x.includes("windowactivate") ? focus : 0, stderr: "" };
+    });
+    await d.open("https://example.com/a", { newTab: false });
+    assert.equal(ran.length, 1);
+    assert.deepEqual(desktopCalls().at(-1)[2].actions.map((a) => a.keys ?? a.text),
+      ["ctrl+l", "https://example.com/a", "Delete", "Return"]);
+    st.failAt = 1;
+    await assert.rejects(d.open("https://example.com/a", { newTab: false }), sdk.DesktopActionError);
+    st.failAt = null;
+    ran = [];
+    focus = 1; // no browser open yet: start one
+    const n = desktopCalls().length;
+    await d.open("https://example.com/a", { newTab: false });
+    assert.ok(ran[1].includes("setsid chromium-desktop 'https://example.com/a'"), ran[1]);
+    assert.equal(desktopCalls().length, n);
+  });
+
   it("boot waits for the desktop again", async () => {
     await sb.stop();
     await sb.boot();

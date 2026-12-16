@@ -2139,12 +2139,28 @@ export class SandboxDesktop {
     return this.one({ type: "wait", duration_ms: Math.max(1, Math.trunc(seconds * 1000)) });
   }
 
-  /** Open `url` in the desktop's browser. */
-  async open(url: string): Promise<void> {
+  /**
+   * Open `url` in the desktop's browser, in a new tab.
+   *
+   * `newTab: false` loads it in the tab on screen instead: every tab keeps its
+   * memory, so a long run on a small machine should reuse one. It starts the
+   * browser if none is open.
+   */
+  async open(url: string, opts: { newTab?: boolean } = {}): Promise<void> {
     if (typeof url !== "string" || !url || url.includes("\n")) {
       throw new InvalidArgumentError("url must be a non-empty single-line string");
     }
     await this.waitReady();
+    if (opts.newTab === false && (await this.runScript(FOCUS_SCRIPT)).exitCode === 0) {
+      // Delete drops what the address bar completed from its history; without it
+      // "/a" opened "/a/long/path".
+      const done = await this.act([
+        { type: "key", keys: "ctrl+l" }, { type: "type", text: url },
+        { type: "key", keys: "Delete" }, { type: "key", keys: "Return" },
+      ]);
+      if (done.error) throw new DesktopActionError(done);
+      return;
+    }
     const r = await this.runScript(openScript(url));
     if (r.exitCode !== 0) {
       throw new DesktopActionError({
@@ -2246,6 +2262,11 @@ export class SandboxDesktop {
     };
   }
 }
+
+/** Brings the open browser window to the front; exit 1 when there is none. */
+const FOCUS_SCRIPT = `id=$(desktop-run xdotool search --onlyvisible --class chromium 2>/dev/null | tail -n 1)
+[ -n "$id" ] && desktop-run xdotool windowactivate --sync "$id"
+`;
 
 /**
  * Starts the browser in the background and watches it for a second: a browser

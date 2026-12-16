@@ -251,11 +251,24 @@ class Desktop:
     def wait(self, seconds: float) -> DesktopResult:
         return self._one({"type": "wait", "duration_ms": max(1, int(seconds * 1000))})
 
-    def open(self, url: str) -> None:
-        """Open ``url`` in the desktop's browser."""
+    def open(self, url: str, *, new_tab: bool = True) -> None:
+        """Open ``url`` in the desktop's browser, in a new tab.
+
+        ``new_tab=False`` loads it in the tab on screen instead: every tab keeps its
+        memory, so a long run on a small machine should reuse one. It starts the
+        browser if none is open.
+        """
         if not isinstance(url, str) or not url or "\n" in url:
             raise InvalidArgumentError("url must be a non-empty single-line string")
         self._wait_ready()
+        if not new_tab and self._sb.run(_FOCUS_SCRIPT).exit_code == 0:
+            # Delete drops what the address bar completed from its history;
+            # without it "/a" opened "/a/long/path".
+            r = self.act([{"type": "key", "keys": "ctrl+l"}, {"type": "type", "text": url},
+                          {"type": "key", "keys": "Delete"}, {"type": "key", "keys": "Return"}])
+            if r.error:
+                raise DesktopActionError(r)
+            return
         r = self._sb.run(_open_script(url))
         if r.exit_code != 0:
             raise DesktopActionError(DesktopResult(True, 0, 0, (0, 0), 0, ActionError(0, r.stderr or "could not open the browser"), None))
@@ -351,6 +364,11 @@ class Desktop:
                        "detail": "original"},
         }
 
+
+# Brings the open browser window to the front; exit 1 when there is none.
+_FOCUS_SCRIPT = """id=$(desktop-run xdotool search --onlyvisible --class chromium 2>/dev/null | tail -n 1)
+[ -n "$id" ] && desktop-run xdotool windowactivate --sync "$id"
+"""
 
 # Starts the browser in the background and watches it for a second: a browser
 # that cannot start exits within that time, and its exit status and last output

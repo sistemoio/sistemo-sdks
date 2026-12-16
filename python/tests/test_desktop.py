@@ -200,6 +200,31 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertLess(took, 3)
 
+    def test_open_can_reuse_the_tab(self):
+        ran = []
+
+        class R:
+            def __init__(self, code):
+                self.exit_code, self.stderr = code, ""
+
+        self.sb.run = lambda script: ran.append(script) or R(0)
+        self.sb.desktop.open("https://example.com/a", new_tab=False)
+        self.assertEqual(len(ran), 1)  # focused the window; started no browser
+        self.assertIn("windowactivate", ran[0])
+        self.assertEqual([a.get("keys") or a.get("text") for a in desktop_calls()[-1][2]["actions"]],
+                         ["ctrl+l", "https://example.com/a", "Delete", "Return"])
+        ST.fail_at = 1
+        with self.assertRaises(DesktopActionError):
+            self.sb.desktop.open("https://example.com/a", new_tab=False)
+
+        ST.fail_at = None
+        ran.clear()  # no browser open yet: start one
+        before = len(desktop_calls())
+        self.sb.run = lambda script: ran.append(script) or R(1 if "windowactivate" in script else 0)
+        self.sb.desktop.open("https://example.com/a", new_tab=False)
+        self.assertIn("setsid chromium-desktop https://example.com/a", ran[1])
+        self.assertEqual(len(desktop_calls()), before)
+
     def test_boot_waits_for_the_desktop_again(self):
         self.sb.desktop.click(1, 1)  # the desktop has been seen running
         self.sb.stop()
