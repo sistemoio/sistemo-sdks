@@ -561,6 +561,7 @@ class Sandbox:
         self._apply_machine(
             self._client.request("POST", f"/v1/machines/{_seg(self.id)}/stop")
         )
+        self.desktop._ready = False  # a new boot draws a new desktop: wait for it again
         return self
 
     def boot(self) -> "Sandbox":
@@ -572,6 +573,7 @@ class Sandbox:
         self._apply_machine(
             self._client.request("POST", f"/v1/machines/{_seg(self.id)}/start")
         )
+        self.desktop._ready = False  # a new boot draws a new desktop: wait for it again
         return self
 
     def wait(self, timeout: float, *, poll_interval: float = 1.0) -> "Sandbox":

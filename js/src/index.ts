@@ -18,7 +18,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the API refuses generic library UAs with a 403.
 // Browsers ignore attempts to set User-Agent and send their own, so this is a
 // no-op there.
-const USER_AGENT = "@sistemo/sdk/0.5.0";
+const USER_AGENT = "@sistemo/sdk/0.5.1";
 
 /** One page of command output: the most the API gives in one answer. */
 const OUTPUT_PAGE = 1 << 20;
@@ -1842,8 +1842,8 @@ export class SandboxPreviews {
 export type DesktopAction =
   | { type: "click"; x?: number; y?: number; button?: "left" | "right" | "middle"; count?: number; modifiers?: string[] }
   | { type: "move"; x: number; y: number }
-  | { type: "drag"; path: number[][]; button?: "left" | "right" | "middle"; modifiers?: string[] }
-  | { type: "mouse_down" | "mouse_up"; button?: "left" | "right" | "middle"; x?: number; y?: number }
+  | { type: "drag"; path: number[][]; modifiers?: string[] }
+  | { type: "mouse_down" | "mouse_up"; button?: "left" | "right" | "middle" }
   | { type: "scroll"; dx?: number; dy?: number; x?: number; y?: number; modifiers?: string[] }
   | { type: "type"; text: string }
   | { type: "key"; keys: string; repeat?: number }
@@ -2039,6 +2039,11 @@ export class SandboxDesktop {
     return toDesktopResult(rec);
   }
 
+  /** @internal A new boot draws a new desktop: the next action waits for it again. */
+  rebooted(): void {
+    this.ready = false;
+  }
+
   /**
    * Before the first action: wait for the desktop to come up. A new desktop
    * machine is running a moment before its desktop is. Waits once; after the
@@ -2052,6 +2057,7 @@ export class SandboxDesktop {
       try {
         if ((await this.status()).running) break;
       } catch (e) {
+        if (e instanceof NoDesktopError) throw e; // nothing to wait for; open() would otherwise "succeed"
         if (!(e instanceof DesktopNotRunningError)) break; // the action reports it
       }
       if (Date.now() >= deadline) break;
@@ -2139,7 +2145,7 @@ export class SandboxDesktop {
       throw new InvalidArgumentError("url must be a non-empty single-line string");
     }
     await this.waitReady();
-    const r = await this.runScript(`setsid chromium-desktop ${shQuote(url)} >/dev/null 2>&1 < /dev/null &`);
+    const r = await this.runScript(openScript(url));
     if (r.exitCode !== 0) {
       throw new DesktopActionError({
         running: true, width: 0, height: 0, cursor: { x: 0, y: 0 }, executed: 0,
@@ -2239,6 +2245,31 @@ export class SandboxDesktop {
       output: { type: "computer_screenshot", image_url: "data:image/png;base64," + r.screenshot.base64, detail: "original" },
     };
   }
+}
+
+/**
+ * Starts the browser in the background and watches it for a second: a browser
+ * that cannot start exits within that time, and its exit status and last output
+ * are the answer. One still running has started; one that exits 0 handed the
+ * URL to the browser already open. A finished child stays a zombie until waited
+ * on, so "gone" is read from /proc, not `kill -0`.
+ */
+function openScript(url: string): string {
+  return `log=$(mktemp)
+setsid chromium-desktop ${shQuote(url)} >"$log" 2>&1 </dev/null &
+pid=$!
+i=0
+while [ $i -lt 10 ]; do
+  st=$(cut -d' ' -f3 /proc/$pid/stat 2>/dev/null)
+  if [ -z "$st" ] || [ "$st" = Z ]; then
+    wait $pid; rc=$?
+    [ $rc -eq 0 ] || tail -c 1000 "$log" >&2
+    rm -f "$log"; exit $rc
+  fi
+  sleep 0.1; i=$((i+1))
+done
+rm -f "$log"
+`;
 }
 
 async function noDesktop<T>(f: () => Promise<T>): Promise<T> {
@@ -2960,6 +2991,7 @@ export class Sandbox {
     this.applyMachine(
       await this.client.request<{ state?: string }>("POST", `/v1/machines/${seg(this.id)}/stop`),
     );
+    this.desktop.rebooted();
     return this;
   }
 
@@ -2973,6 +3005,7 @@ export class Sandbox {
     this.applyMachine(
       await this.client.request<{ state?: string }>("POST", `/v1/machines/${seg(this.id)}/start`),
     );
+    this.desktop.rebooted();
     return this;
   }
 

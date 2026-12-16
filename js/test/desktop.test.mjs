@@ -2,6 +2,10 @@
 import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as sdk from "../dist/index.js";
 
 const PNG = Buffer.from("\x89PNG-fake", "latin1");
@@ -23,6 +27,9 @@ const server = http.createServer((req, res) => {
     };
     if (req.url === "/v1/machines" && req.method === "POST") return send(201, { id: "m1", state: "running", memory_mb: body.memory_mb });
     if (req.url === "/v1/machines/m1" && req.method === "GET") return send(200, { id: "m1", state: "running" });
+    if (/^\/v1\/machines\/m1\/(stop|start)$/.test(req.url) && req.method === "POST") {
+      return send(200, { id: "m1", state: req.url.endsWith("stop") ? "stopped" : "running" });
+    }
     if (req.url.startsWith("/v1/machines/m1/desktop")) {
       if (req.method === "GET" && st.starting > 0) {
         st.starting--;
@@ -217,6 +224,61 @@ describe("desktop", () => {
     assert.equal(out.type, "computer_call_output");
     assert.equal(out.call_id, "c1");
     assert.deepEqual(out.output, { type: "computer_screenshot", image_url: "data:image/png;base64," + PNG64, detail: "original" });
+  });
+
+  it("open without a desktop throws and runs nothing", async () => {
+    const ran = [];
+    const d = new sdk.SandboxDesktop(client, () => "m1", async (x) => { ran.push(x); return { exitCode: 0, stderr: "" }; });
+    st.status = [501, { code: "not_implemented", detail: "this machine has no desktop" }];
+    await assert.rejects(d.open("https://example.com"), sdk.NoDesktopError);
+    assert.deepEqual(ran, []);
+  });
+
+  it("the open script reports a browser that cannot start", { skip: process.platform !== "linux" }, async () => {
+    let script;
+    const d = new sdk.SandboxDesktop(client, () => "m1", async (x) => { script = x; return { exitCode: 0, stderr: "" }; });
+    await d.open("https://example.com/");
+    const runWith = (body) => {
+      const dir = mkdtempSync(join(tmpdir(), "sistemo-open-"));
+      try {
+        writeFileSync(join(dir, "chromium-desktop"), `#!/bin/sh\n${body}\n`);
+        chmodSync(join(dir, "chromium-desktop"), 0o755);
+        return spawnSync("sh", ["-c", script], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` }, encoding: "utf8", timeout: 10_000 });
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    };
+    const bad = runWith('echo "sandbox failed to start" >&2; exit 3');
+    assert.equal(bad.status, 3);
+    assert.match(bad.stderr, /sandbox failed to start/);
+    assert.equal(runWith("exit 0").status, 0); // handed the URL to the open browser
+    assert.equal(runWith("sleep 3").status, 0); // started and still running
+  });
+
+  it("boot waits for the desktop again", async () => {
+    await sb.stop();
+    await sb.boot();
+    st.starting = 2;
+    const n = desktopCalls().length;
+    await sb.desktop.click(1, 1);
+    assert.deepEqual(desktopCalls().slice(n).map((c) => c[0]), ["GET", "GET", "GET", "POST"]);
+  });
+
+  it("DesktopAction refuses what the API refuses", () => {
+    const root = new URL("..", import.meta.url).pathname;
+    const dir = mkdtempSync(join(root, "test", "types-"));
+    try {
+      writeFileSync(join(dir, "t.ts"), `import type { DesktopAction } from "../../dist/index.js";
+export const ok: DesktopAction[] = [{ type: "drag", path: [[1, 2], [3, 4]], modifiers: ["shift"] }, { type: "mouse_down", button: "right" }];
+// @ts-expect-error drag takes no button
+export const a: DesktopAction = { type: "drag", path: [[1, 2], [3, 4]], button: "left" };
+// @ts-expect-error mouse_down takes no x
+export const b: DesktopAction = { type: "mouse_down", x: 1 };
+// @ts-expect-error mouse_up takes no y
+export const c: DesktopAction = { type: "mouse_up", y: 1 };
+`);
+      execFileSync(join(root, "node_modules/.bin/tsc"),
+        ["--noEmit", "--strict", "--skipLibCheck", "--target", "ES2022", "--module", "ESNext", "--moduleResolution", "Bundler", join(dir, "t.ts")],
+        { encoding: "utf8" });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it("the first action waits for a desktop that is still starting", async () => {
