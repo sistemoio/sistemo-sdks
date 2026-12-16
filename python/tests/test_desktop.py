@@ -53,6 +53,8 @@ class H(BaseHTTPRequestHandler):
             return self.out(201, {"id": "m1", "state": "running", "memory_mb": body.get("memory_mb")})
         if self.path == "/v1/machines/m1" and self.command == "GET":
             return self.out(200, {"id": "m1", "state": "running"})
+        if self.path in ("/v1/machines/m1/stop", "/v1/machines/m1/start") and self.command == "POST":
+            return self.out(200, {"id": "m1", "state": "stopped" if self.path.endswith("stop") else "running"})
         if self.path.startswith("/v1/machines/m1/desktop"):
             if self.command == "GET" and ST.starting > 0:
                 ST.starting -= 1
@@ -158,6 +160,79 @@ class DesktopTest(unittest.TestCase):
         self.sb.run = lambda script: seen.append(script) or R()
         self.sb.desktop.open("https://example.com/?a=1&b=$(id);rm -rf /")
         self.assertIn("'https://example.com/?a=1&b=$(id);rm -rf /'", seen[0])
+
+    def test_open_without_a_desktop_raises_and_runs_nothing(self):
+        # Audit run 28: open() on a machine with no desktop "succeeded" (the
+        # ready-wait swallowed the 501 and the browser was only backgrounded).
+        ran = []
+        self.sb.run = lambda script: ran.append(script)
+        self.sb.desktop._ready = False  # a fresh Sandbox
+        ST.status = (501, {"code": "not_implemented", "detail": "this machine has no desktop"})
+        with self.assertRaises(NoDesktopError):
+            self.sb.desktop.open("https://example.com")
+        self.assertEqual(ran, [])
+
+    def test_open_script_reports_a_browser_that_cannot_start(self):
+        import os
+        import subprocess
+        import tempfile
+        import time
+        from sistemo.desktop import _open_script
+
+        def run_with(browser_body):
+            d = tempfile.mkdtemp()
+            with open(os.path.join(d, "chromium-desktop"), "w") as f:
+                f.write("#!/bin/sh\n" + browser_body + "\n")
+            os.chmod(os.path.join(d, "chromium-desktop"), 0o755)
+            env = dict(os.environ, PATH=d + ":" + os.environ["PATH"])
+            t = time.monotonic()
+            p = subprocess.run(["sh", "-c", _open_script("https://example.com/")], env=env,
+                               capture_output=True, text=True, timeout=10)
+            return p.returncode, p.stderr, time.monotonic() - t
+
+        rc, err, _ = run_with('echo "sandbox failed to start" >&2; exit 3')
+        self.assertEqual(rc, 3)
+        self.assertIn("sandbox failed to start", err)
+        rc, _, took = run_with("exit 0")  # handed the URL to the open browser
+        self.assertEqual(rc, 0)
+        self.assertLess(took, 0.9)
+        rc, _, took = run_with("sleep 5")  # started and still running
+        self.assertEqual(rc, 0)
+        self.assertLess(took, 3)
+
+    def test_open_can_reuse_the_tab(self):
+        ran = []
+
+        class R:
+            def __init__(self, code):
+                self.exit_code, self.stderr = code, ""
+
+        self.sb.run = lambda script: ran.append(script) or R(0)
+        self.sb.desktop.open("https://example.com/a", new_tab=False)
+        self.assertEqual(len(ran), 1)  # focused the window; started no browser
+        self.assertIn("windowactivate", ran[0])
+        self.assertEqual([a.get("keys") or a.get("text") for a in desktop_calls()[-1][2]["actions"]],
+                         ["ctrl+l", "https://example.com/a", "Delete", "Return"])
+        ST.fail_at = 1
+        with self.assertRaises(DesktopActionError):
+            self.sb.desktop.open("https://example.com/a", new_tab=False)
+
+        ST.fail_at = None
+        ran.clear()  # no browser open yet: start one
+        before = len(desktop_calls())
+        self.sb.run = lambda script: ran.append(script) or R(1 if "windowactivate" in script else 0)
+        self.sb.desktop.open("https://example.com/a", new_tab=False)
+        self.assertIn("setsid chromium-desktop https://example.com/a", ran[1])
+        self.assertEqual(len(desktop_calls()), before)
+
+    def test_boot_waits_for_the_desktop_again(self):
+        self.sb.desktop.click(1, 1)  # the desktop has been seen running
+        self.sb.stop()
+        self.sb.boot()
+        ST.starting = 2  # the new boot's desktop is still starting
+        before = len([c for c in ST.calls if c[0] == "GET"])
+        self.sb.desktop.click(1, 1)
+        self.assertEqual(len([c for c in ST.calls if c[0] == "GET"]) - before, 3)
 
     # ── Anthropic ──────────────────────────────────────────────────────
     def test_anthropic_toolset_turn(self):

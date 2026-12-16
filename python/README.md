@@ -435,6 +435,12 @@ After a failed action every later block answers "Not executed".
 
 ## Changelog
 
+### 0.5.1
+
+- `sb.desktop.open()` on a sandbox without a desktop raises `NoDesktopError`, like every other helper, and it raises `DesktopActionError` when the browser cannot start. Both used to report success.
+- After `sb.stop()` and `sb.boot()`, the first desktop action waits for the desktop again.
+- `sb.desktop.open(url, new_tab=False)` loads the page in the tab on screen instead of a new one; every tab keeps its memory.
+
 ### 0.5.0
 
 - `sb.desktop` drives the screen of a `desktop` sandbox: `act()` runs a batch of mouse and keyboard actions and can end with a screenshot; `click`, `type`, `key`, `scroll`, `drag`, `screenshot`, `open` and others make one call each. `anthropic()` and `openai()` run a model's computer-use calls and return its tool results. New errors: `NoDesktopError`, `DesktopNotRunningError`, `DesktopActionError`.

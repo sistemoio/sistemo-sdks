@@ -146,6 +146,8 @@ class Desktop:
                     break
             except DesktopNotRunningError:
                 pass
+            except NoDesktopError:
+                raise  # no desktop to wait for; open() would otherwise "succeed"
             except APIError:
                 break  # any other answer: the action reports it
             if time.monotonic() >= deadline:
@@ -249,12 +251,25 @@ class Desktop:
     def wait(self, seconds: float) -> DesktopResult:
         return self._one({"type": "wait", "duration_ms": max(1, int(seconds * 1000))})
 
-    def open(self, url: str) -> None:
-        """Open ``url`` in the desktop's browser."""
+    def open(self, url: str, *, new_tab: bool = True) -> None:
+        """Open ``url`` in the desktop's browser, in a new tab.
+
+        ``new_tab=False`` loads it in the tab on screen instead: every tab keeps its
+        memory, so a long run on a small machine should reuse one. It starts the
+        browser if none is open.
+        """
         if not isinstance(url, str) or not url or "\n" in url:
             raise InvalidArgumentError("url must be a non-empty single-line string")
         self._wait_ready()
-        r = self._sb.run(f"setsid chromium-desktop {shlex.quote(url)} >/dev/null 2>&1 < /dev/null &")
+        if not new_tab and self._sb.run(_FOCUS_SCRIPT).exit_code == 0:
+            # Delete drops what the address bar completed from its history;
+            # without it "/a" opened "/a/long/path".
+            r = self.act([{"type": "key", "keys": "ctrl+l"}, {"type": "type", "text": url},
+                          {"type": "key", "keys": "Delete"}, {"type": "key", "keys": "Return"}])
+            if r.error:
+                raise DesktopActionError(r)
+            return
+        r = self._sb.run(_open_script(url))
         if r.exit_code != 0:
             raise DesktopActionError(DesktopResult(True, 0, 0, (0, 0), 0, ActionError(0, r.stderr or "could not open the browser"), None))
 
@@ -348,6 +363,38 @@ class Desktop:
             "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + r.screenshot.base64,
                        "detail": "original"},
         }
+
+
+# Brings the open browser window to the front; exit 1 when there is none.
+_FOCUS_SCRIPT = """id=$(desktop-run xdotool search --onlyvisible --class chromium 2>/dev/null | tail -n 1)
+[ -n "$id" ] && desktop-run xdotool windowactivate --sync "$id"
+"""
+
+# Starts the browser in the background and watches it for a second: a browser
+# that cannot start exits within that time, and its exit status and last output
+# are the answer. One that is still running has started; one that exits 0 handed
+# the URL to the browser already open. (Until 0.5.1 the browser was only
+# backgrounded, so a failed start reported success.) A finished child stays a
+# zombie until waited on, so "gone" is read from /proc, not `kill -0`.
+_OPEN_SCRIPT = """log=$(mktemp)
+setsid chromium-desktop {url} >"$log" 2>&1 </dev/null &
+pid=$!
+i=0
+while [ $i -lt 10 ]; do
+  st=$(cut -d' ' -f3 /proc/$pid/stat 2>/dev/null)
+  if [ -z "$st" ] || [ "$st" = Z ]; then
+    wait $pid; rc=$?
+    [ $rc -eq 0 ] || tail -c 1000 "$log" >&2
+    rm -f "$log"; exit $rc
+  fi
+  sleep 0.1; i=$((i+1))
+done
+rm -f "$log"
+"""
+
+
+def _open_script(url: str) -> str:
+    return _OPEN_SCRIPT.format(url=shlex.quote(url))
 
 
 def _no_desktop(e: APIError) -> APIError:
