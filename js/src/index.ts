@@ -18,7 +18,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the API refuses generic library UAs with a 403.
 // Browsers ignore attempts to set User-Agent and send their own, so this is a
 // no-op there.
-const USER_AGENT = "@sistemo/sdk/0.5.2";
+const USER_AGENT = "@sistemo/sdk/0.6.0";
 
 /**
  * How long a read that answers JSON waits for its answer to START before it is
@@ -199,6 +199,13 @@ export class NotFoundError extends APIError {}
 export class RateLimitError extends APIError {}
 
 /**
+ * 429 `desktop_taken_over` — a person has control of the desktop, so nothing
+ * ran. Thrown after waiting `rateLimitWaitMs` for them to hand it back (120 s by
+ * default). `sb.desktop.screenshot()` works meanwhile.
+ */
+export class DesktopTakenOverError extends RateLimitError {}
+
+/**
  * 410 — it existed and is no longer retained.
  *
  * Deliberately NOT a `NotFoundError`. Telling a caller their job never existed,
@@ -349,6 +356,7 @@ function apiError(
   if (status === 401 || status === 403) return new AuthError(status, detail, code, body, extra);
   if (status === 404) return new NotFoundError(status, detail, code, body, extra);
   if (status === 410) return new GoneError(status, detail, code, body, extra);
+  if (status === 429 && code === "desktop_taken_over") return new DesktopTakenOverError(status, detail, code, body, extra);
   if (status === 429) return new RateLimitError(status, detail, code, body, extra);
   if (status === 409) {
     if (code === "too_many_execs") return new TooManyExecsError(status, detail, code, body, extra);
@@ -1891,12 +1899,15 @@ export interface DesktopResult {
   executed: number;
   error: DesktopActionFailure | null;
   screenshot: Screenshot | null;
+  /** Whether a person has the mouse and keyboard, until when at most. null: nobody can take control of this desktop. */
+  control: { active: boolean; until: string | null } | null;
 }
 
 function toDesktopResult(d: Record<string, unknown>): DesktopResult {
   const cur = (d.cursor ?? {}) as Record<string, unknown>;
   const err = d.error as Record<string, unknown> | null | undefined;
   const shot = d.screenshot as Record<string, unknown> | null | undefined;
+  const ctl = d.control as Record<string, unknown> | null | undefined;
   const b64 = shot ? String(shot.data ?? "") : "";
   return {
     running: Boolean(d.running),
@@ -1914,6 +1925,7 @@ function toDesktopResult(d: Record<string, unknown>): DesktopResult {
           base64: b64,
         }
       : null,
+    control: ctl ? { active: Boolean(ctl.active), until: typeof ctl.until === "string" ? ctl.until : null } : null,
   };
 }
 
@@ -2091,8 +2103,49 @@ export class SandboxDesktop {
       return toDesktopResult(rec);
     } catch (e) {
       if (!(e instanceof DesktopNotRunningError)) throw e;
-      return { running: false, width: 0, height: 0, cursor: { x: 0, y: 0 }, executed: 0, error: null, screenshot: null };
+      return { running: false, width: 0, height: 0, cursor: { x: 0, y: 0 }, executed: 0, error: null, screenshot: null, control: null };
     }
+  }
+
+  /**
+   * A private link for a person to see the screen: open `link.url` in a browser.
+   * View only: the machine ignores the mouse and keyboard of it.
+   *
+   * ⚠ Whoever has the link sees everything on the screen.
+   */
+  watch(expiresIn = 3600): Promise<Preview> {
+    return this.link("view", expiresIn, 86400);
+  }
+
+  /**
+   * Let a person use the mouse and keyboard, through the private link this
+   * returns, for at most `expiresIn` seconds (an hour at most).
+   *
+   * Your own actions pause at once: they wait for the hand-back
+   * (`rateLimitWaitMs`, 120 s by default), then throw `DesktopTakenOverError`.
+   * Screenshots still work, and show what the person does. It ends with
+   * `endControl()`, when the time is up, when nobody opens the link for 10
+   * minutes, or 2 minutes after the person disconnects.
+   */
+  allowControl(expiresIn = 900): Promise<Preview> {
+    return this.link("control", expiresIn, 3600);
+  }
+
+  /** Take the desktop back. The control links stop working. Succeeds when nobody has control. */
+  async endControl(): Promise<void> {
+    await noDesktop(() => this.client.request("DELETE", `/v1/machines/${seg(this.id())}/desktop/control`));
+  }
+
+  private async link(mode: "view" | "control", expiresIn: number, most: number): Promise<Preview> {
+    if (!Number.isInteger(expiresIn) || expiresIn < 60 || expiresIn > most) {
+      throw new InvalidArgumentError(`expiresIn must be 60 to ${most} seconds (got ${String(expiresIn)})`);
+    }
+    await this.waitReady();
+    // ⚠ Not retried, as for sb.preview(): a second link would be one nobody holds
+    // the token of.
+    return toPreview(await noDesktop(() => this.client.request<PreviewRecord>(
+      "POST", `/v1/machines/${seg(this.id())}/desktop/links`, { mode, expires_in: expiresIn }, { maxRetries: 0 },
+    )));
   }
 
   private async one(action: DesktopAction): Promise<DesktopResult> {
@@ -2188,7 +2241,7 @@ export class SandboxDesktop {
       const why = r.stderr.trim() || `exit code ${r.exitCode}`;
       throw new DesktopActionError({
         running: true, width: 0, height: 0, cursor: { x: 0, y: 0 }, executed: 0,
-        error: { action: 0, message: why }, screenshot: null,
+        error: { action: 0, message: why }, screenshot: null, control: null,
       }, `the browser did not start: ${why}`);
     }
   }
@@ -3195,7 +3248,7 @@ for (const [name, cls] of Object.entries({
   AsyncExecUnsupportedError, ExecStartUnconfirmed, TooManyExecsError,
   ProcessLimitError, DiskFullError, OutOfMemoryError, MachineNotRunningError,
   PublicPreviewRequiresPaymentError, PublicPreviewUnavailableError, PreviewLimitError,
-  DesktopNotRunningError, NoDesktopError, DesktopActionError,
+  DesktopNotRunningError, NoDesktopError, DesktopTakenOverError, DesktopActionError,
   MachineTimeout, JobTimeout,
   FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, FileTooLargeError,
   PreconditionFailedError, FileIntegrityError, FileEncodingError, FileChangedError, TransferError, TransferCancelled,
