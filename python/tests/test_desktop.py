@@ -204,15 +204,19 @@ class DesktopTest(unittest.TestCase):
         ran = []
 
         class R:
-            def __init__(self, code):
-                self.exit_code, self.stderr = code, ""
+            def __init__(self, code, stdout=""):
+                self.exit_code, self.stdout, self.stderr = code, stdout, ""
 
-        self.sb.run = lambda script: ran.append(script) or R(0)
+        self.sb.run = lambda script: ran.append(script) or R(0, "640 89\n")
         self.sb.desktop.open("https://example.com/a", new_tab=False)
         self.assertEqual(len(ran), 1)  # focused the window; started no browser
         self.assertIn("windowactivate", ran[0])
-        self.assertEqual([a.get("keys") or a.get("text") for a in desktop_calls()[-1][2]["actions"]],
-                         ["ctrl+l", "https://example.com/a", "Delete", "Return"])
+        # ⚠ A click on the address bar, never ctrl+l: the page sees a shortcut first,
+        # and the start of the URL was typed into it.
+        self.assertEqual(desktop_calls()[-1][2]["actions"],
+                         [{"type": "click", "x": 640, "y": 89}, {"type": "key", "keys": "ctrl+a"},
+                          {"type": "type", "text": "https://example.com/a"},
+                          {"type": "key", "keys": "Delete"}, {"type": "key", "keys": "Return"}])
         ST.fail_at = 1
         with self.assertRaises(DesktopActionError):
             self.sb.desktop.open("https://example.com/a", new_tab=False)
@@ -224,6 +228,86 @@ class DesktopTest(unittest.TestCase):
         self.sb.desktop.open("https://example.com/a", new_tab=False)
         self.assertIn("setsid chromium-desktop https://example.com/a", ran[1])
         self.assertEqual(len(desktop_calls()), before)
+
+    def test_the_address_bar_script_picks_only_a_window_that_has_one(self):
+        import os
+        import subprocess
+        import tempfile
+        from sistemo.desktop import _ADDRESS_BAR_SCRIPT
+
+        def run_with(windows):  # id -> (role, state), topmost last
+            d = tempfile.mkdtemp()
+            cases = "".join(f"{i}) echo 'WM_WINDOW_ROLE(STRING) = \"{r}\"'; echo '_NET_WM_STATE(ATOM) = {s}' ;;\n"
+                            for i, (r, s) in windows.items())
+            with open(os.path.join(d, "desktop-run"), "w") as f:
+                f.write(f"""#!/bin/sh
+case "$1 $2" in
+  "xdotool search") printf '%s\\n' {" ".join(windows)} ;;
+  "xdotool windowactivate") echo "$4" > {d}/front ;;
+  xprop*) case "$3" in
+{cases}esac ;;
+  xwininfo*) echo "  Absolute upper-left X:  100"; echo "  Absolute upper-left Y:  27"; echo "  Width: 1000" ;;
+esac
+""")
+            os.chmod(os.path.join(d, "desktop-run"), 0o755)
+            p = subprocess.run(["sh", "-c", _ADDRESS_BAR_SCRIPT], capture_output=True, text=True, timeout=10,
+                               env=dict(os.environ, PATH=d + ":" + os.environ["PATH"]))
+            front = os.path.join(d, "front")
+            return p.returncode, p.stdout.strip(), open(front).read().strip() if os.path.exists(front) else None
+
+        self.assertEqual(run_with({"1": ("browser", "")}), (0, "600 89", "1"))
+        self.assertEqual(run_with({"1": ("browser", ""), "2": ("pop-up", "")}), (0, "600 89", "1"))
+        self.assertEqual(run_with({"1": ("browser", "_NET_WM_STATE_FULLSCREEN")}), (1, "", None))
+        self.assertEqual(run_with({"2": ("pop-up", "")}), (1, "", None))
+
+    def test_a_browser_that_cannot_start_says_so(self):
+        class R:
+            exit_code, stdout, stderr = 3, "", "sandbox failed to start\n"
+
+        self.sb.run = lambda script: R()
+        with self.assertRaises(DesktopActionError) as cm:
+            self.sb.desktop.open("https://example.com")
+        self.assertEqual(str(cm.exception), "the browser did not start: sandbox failed to start")
+
+    def test_a_failed_screenshot_is_an_error_to_the_model(self):
+        # fail_at 0 of an empty batch: the actions ran, the picture did not come.
+        real = self.sb.desktop.act
+        self.sb.desktop.act = lambda *a, **k: real([{"type": "wait", "duration_ms": 1}])
+        out = self.sb.desktop.anthropic([
+            {"type": "tool_use", "id": "t1", "name": "zoom", "toolset_name": "computer", "input": {"region": [0, 0, 9000, 10]}},
+            {"type": "tool_use", "id": "t2", "name": "left_click", "toolset_name": "computer", "input": {"coordinate": [5, 6]}}])
+        self.assertEqual([r.get("is_error") for r in out], [True, True])
+        self.assertEqual(out[0]["content"][0]["text"], "no screenshot was returned")
+
+    def test_a_message_of_its_own_is_kept(self):
+        from sistemo.desktop import ActionError, DesktopResult
+
+        def text(error, *message):
+            return str(DesktopActionError(DesktopResult(True, 0, 0, (0, 0), 0, error, None), *message))
+
+        self.assertEqual(text(None, "mine"), "mine")
+        self.assertEqual(text(ActionError(2, "boom"), "mine"), "mine")
+        self.assertEqual(text(ActionError(2, "boom")), "action 2 failed: boom")
+        self.assertEqual(text(None), "a desktop action failed")
+
+    def test_status_is_not_running_while_the_desktop_starts(self):
+        ST.starting = 1
+        self.assertFalse(self.sb.desktop.status().running)  # raised DesktopNotRunningError in 0.5.1
+        self.assertTrue(self.sb.desktop.status().running)
+        ST.status = (501, {"code": "not_implemented", "detail": "this machine has no desktop"})
+        with self.assertRaises(NoDesktopError) as cm:
+            self.sb.desktop.status()
+        self.assertEqual(str(cm.exception), "[501] this machine has no desktop (not_implemented)")
+        ST.status = (409, {"code": "machine_not_running", "detail": "machine is stopped"})
+        with self.assertRaises(APIError):
+            self.sb.desktop.status()
+
+    def test_a_clone_lets_the_api_choose_the_memory(self):
+        for kw in ({"snapshot_id": "s"}, {"root_volume_id": "v"}):
+            Sandbox(client=self.c, **kw)
+            self.assertNotIn("memory_mb", ST.calls[-1][2])
+        Sandbox(client=self.c, snapshot_id="s", memory_mb=512)
+        self.assertEqual(ST.calls[-1][2]["memory_mb"], 512)
 
     def test_boot_waits_for_the_desktop_again(self):
         self.sb.desktop.click(1, 1)  # the desktop has been seen running

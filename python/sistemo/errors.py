@@ -145,10 +145,10 @@ class DesktopActionError(SistemoError):
     """A desktop helper's action failed on the machine. ``result`` says which
     action (``result.error.action``) and how many ran before it."""
 
-    def __init__(self, result):
+    def __init__(self, result, message=None):
         self.result = result
         err = result.error
-        super().__init__(f"action {err.action} failed: {err.message}" if err else "a desktop action failed")
+        super().__init__(message or (f"action {err.action} failed: {err.message}" if err else "a desktop action failed"))
 
 
 class NotFoundError(APIError):
