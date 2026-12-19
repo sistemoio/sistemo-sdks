@@ -12,6 +12,7 @@ import os
 import socket
 import ssl
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -32,6 +33,8 @@ class _State:
         self.post_vanishes = False
         # The same for a DELETE: it was done, and the answer was lost.
         self.delete_vanishes = False
+        # Hold the next answer this long, as a dead connection does.
+        self.silent_once = 0.0
 
 
 def _server(state: _State) -> ThreadingHTTPServer:
@@ -57,6 +60,10 @@ def _server(state: _State) -> ThreadingHTTPServer:
             ):
                 self.close_connection = True
                 return
+            with state.lock:
+                silent, state.silent_once = state.silent_once, 0.0
+            if silent:
+                time.sleep(silent)
             body = json.dumps({"ok": True, "path": self.path}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -106,6 +113,23 @@ class KeepAliveTest(unittest.TestCase):
         self.client.request("GET", "/v1/a")
         self.assertTrue(self.client.request("GET", "/v1/b")["ok"])
         self.assertEqual([p for _, p in self.state.requests], ["/v1/a", "/v1/b"])
+
+    def test_a_read_on_a_dead_connection_moves_to_a_new_one(self) -> None:
+        """A status poll on a connection whose packets no longer arrive hung for
+        the whole timeout (120 s) before it was sent again."""
+        self.client.request("GET", "/v1/a")
+        self.state.silent_once = 4.0
+        started = time.monotonic()
+        with mock.patch("sistemo._client._ANSWER_STARTS_WITHIN", 0.3):
+            self.assertTrue(self.client.request("GET", "/v1/b")["ok"])
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(self.state.connections, 2)
+
+    def test_a_write_still_waits_the_whole_timeout(self) -> None:
+        self.state.silent_once = 1.0
+        with mock.patch("sistemo._client._ANSWER_STARTS_WITHIN", 0.2):
+            self.assertTrue(self.client.request("POST", "/v1/x", {"a": 1}, idempotency_key="k")["ok"])
+        self.assertEqual(len(self.state.requests), 1)
 
     def test_max_retries_0_is_never_sent_twice_on_a_kept_connection(self) -> None:
         """⚠ 0.3.0 resent a DELETE after a dropped connection even with

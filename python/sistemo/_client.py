@@ -142,6 +142,13 @@ def _json_object(raw: bytes) -> Any:
 
 _READ_CHUNK = 64 * 1024
 
+#: How long a read that answers JSON waits for its answer to START before it is
+#: sent again on a new connection. The API answers these within 30 s or with an
+#: error, so a longer silence is a dead connection: a network that changed under
+#: an open one (a VPN, a laptop that moved, a NAT that forgot it) drops its
+#: packets without closing it, and a status poll then hung for the whole
+#: ``timeout``, two minutes, while a new connection would have worked at once.
+_ANSWER_STARTS_WITHIN = 45.0
 #: Reuse a kept-alive connection only if it has been idle less than this. The
 #: edge closes idle client connections after minutes; replacing a connection
 #: well before that keeps "the server closed it as we wrote" a rare event.
@@ -435,6 +442,8 @@ class Client:
                 # ⚠ resend is False for a call made with max_retries=0: a dropped
                 # kept-alive connection is no reason to send that one twice either.
                 replay_safe=resend and self._retry_safe(method, idempotency_key),
+                # Only where the retry that follows is safe and will happen.
+                first_byte=_ANSWER_STARTS_WITHIN if resend and method == "GET" and not want_raw else None,
             )
         except (socket.timeout, TimeoutError) as e:
             # ⚠ socket.timeout is only an alias of TimeoutError from Python 3.10;
@@ -492,6 +501,7 @@ class Client:
         deadline: float,
         *,
         replay_safe: bool,
+        first_byte: float | None = None,
     ) -> tuple[int, Any, bytes]:
         """Send one request and read the whole response: (status, headers, body).
 
@@ -508,7 +518,7 @@ class Client:
         # A tunnel can be kept; anything else (an http:// API, another kind of
         # proxy) goes the old way, one connection per request.
         if proxy and not (parts.scheme == "https" and proxy.lower().startswith(("http://", "https://"))):
-            return self._exchange_urllib(method, url, data, headers, deadline)
+            return self._exchange_urllib(method, url, data, headers, deadline, first_byte)
         target = parts.path or "/"
         if parts.query:
             target += "?" + parts.query
@@ -517,7 +527,8 @@ class Client:
             # in the last few seconds, so "the server had closed it" — which
             # would leave it unsent and unretryable — practically cannot happen.
             conn, reused = self._connection(
-                parts, deadline, _KEEPALIVE_IDLE if replay_safe else _KEEPALIVE_IDLE_UNSAFE, proxy
+                parts, deadline if first_byte is None else min(deadline, time.monotonic() + first_byte),
+                _KEEPALIVE_IDLE if replay_safe else _KEEPALIVE_IDLE_UNSAFE, proxy,
             )
             try:
                 conn.request(method, target, body=data, headers=headers)
@@ -537,7 +548,7 @@ class Client:
                 raise
             if resp.status in (301, 302, 303, 307, 308):
                 self.close()
-                return self._exchange_urllib(method, url, data, headers, deadline)
+                return self._exchange_urllib(method, url, data, headers, deadline, first_byte)
             try:
                 raw = _read_by(resp, deadline)
             except BaseException:
@@ -596,11 +607,14 @@ class Client:
         return conn, False
 
     def _exchange_urllib(
-        self, method: str, url: str, data: bytes | None, headers: dict[str, str], deadline: float
+        self, method: str, url: str, data: bytes | None, headers: dict[str, str], deadline: float,
+        first_byte: float | None = None,
     ) -> tuple[int, Any, bytes]:
         """The pre-0.3.0 transport: one new connection per request via urllib."""
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         remaining = max(0.001, deadline - time.monotonic())
+        if first_byte is not None:
+            remaining = min(remaining, first_byte)  # _read_by then gives the body the rest
         try:
             with urllib.request.build_opener(_Redirects).open(req, timeout=remaining) as resp:
                 return resp.status, resp.headers, _read_by(resp, deadline)

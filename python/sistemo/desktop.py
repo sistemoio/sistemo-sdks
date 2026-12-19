@@ -144,8 +144,6 @@ class Desktop:
             try:
                 if self.status().running:
                     break
-            except DesktopNotRunningError:
-                pass
             except NoDesktopError:
                 raise  # no desktop to wait for; open() would otherwise "succeed"
             except APIError:
@@ -185,9 +183,16 @@ class Desktop:
         return DesktopResult._from(rec)
 
     def status(self) -> DesktopResult:
-        """Whether the desktop runs, its size and the pointer."""
+        """Whether the desktop runs, its size and the pointer.
+
+        ``running`` is False while a new machine's desktop is still starting (a few
+        seconds) and when the desktop was stopped. The other calls wait for a
+        starting desktop by themselves.
+        """
         try:
             rec = self._sb._client.request("GET", f"/v1/machines/{_seg(self._sb.id)}/desktop")
+        except DesktopNotRunningError:
+            return DesktopResult(False, 0, 0, (0, 0), 0, None, None)
         except APIError as e:
             raise _no_desktop(e) from None
         return DesktopResult._from(rec)
@@ -261,17 +266,26 @@ class Desktop:
         if not isinstance(url, str) or not url or "\n" in url:
             raise InvalidArgumentError("url must be a non-empty single-line string")
         self._wait_ready()
-        if not new_tab and self._sb.run(_FOCUS_SCRIPT).exit_code == 0:
+        bar = self._address_bar() if not new_tab else None
+        if bar:
             # Delete drops what the address bar completed from its history;
             # without it "/a" opened "/a/long/path".
-            r = self.act([{"type": "key", "keys": "ctrl+l"}, {"type": "type", "text": url},
+            r = self.act([{"type": "click", "x": bar[0], "y": bar[1]}, {"type": "key", "keys": "ctrl+a"},
+                          {"type": "type", "text": url},
                           {"type": "key", "keys": "Delete"}, {"type": "key", "keys": "Return"}])
             if r.error:
                 raise DesktopActionError(r)
             return
         r = self._sb.run(_open_script(url))
         if r.exit_code != 0:
-            raise DesktopActionError(DesktopResult(True, 0, 0, (0, 0), 0, ActionError(0, r.stderr or "could not open the browser"), None))
+            why = r.stderr.strip() or f"exit code {r.exit_code}"
+            raise DesktopActionError(DesktopResult(True, 0, 0, (0, 0), 0, ActionError(0, why), None),
+                                     f"the browser did not start: {why}")
+
+    def _address_bar(self) -> "Optional[tuple]":
+        r = self._sb.run(_ADDRESS_BAR_SCRIPT)
+        parts = r.stdout.split() if r.exit_code == 0 else []
+        return (int(parts[0]), int(parts[1])) if len(parts) == 2 else None
 
     # ── adapters for computer-use tools ─────────────────────────────────
     def anthropic(self, tool_uses: Iterable[Any]) -> List[dict]:
@@ -310,7 +324,12 @@ class Desktop:
                 answers[b["id"]] = _tool_result(b, text=_text_for(b, r))
                 done += n
             if not failed and shot_block:
-                answers[shot_block["id"]] = _tool_result(shot_block, image=r.screenshot)
+                if r.screenshot is None:  # it used to answer "OK", with no picture
+                    answers[shot_block["id"]] = _tool_result(
+                        shot_block, error=r.error.message if r.error else "no screenshot was returned")
+                    failed = True
+                else:
+                    answers[shot_block["id"]] = _tool_result(shot_block, image=r.screenshot)
             pending, actions = [], []
 
         for b in blocks:
@@ -365,9 +384,32 @@ class Desktop:
         }
 
 
-# Brings the open browser window to the front; exit 1 when there is none.
-_FOCUS_SCRIPT = """id=$(desktop-run xdotool search --onlyvisible --class chromium 2>/dev/null | tail -n 1)
-[ -n "$id" ] && desktop-run xdotool windowactivate --sync "$id"
+# Brings a browser window to the front and prints the middle of its address bar
+# ("x y" on the screen); exit 1 when no window has one.
+#
+# ⚠ open() CLICKS the address bar; it does not press ctrl+l. Chromium offers a
+# shortcut to the page first, so text typed right after ctrl+l went into the page
+# until the page had declined it: the start of the URL was lost, and the rest was
+# sent to a search engine. Measured on a real machine against a page that keeps
+# its thread busy: ctrl+l 3 of 20 right, ctrl+l and a 0.3 s wait 4 of 20, a click
+# 20 of 20. A click on the browser's own controls never passes through the page.
+#
+# 62 is the address bar's centre below the window's top. Pop-ups (role "pop-up")
+# and full-screen windows have no such bar, and a click there would land in the
+# page: they are skipped, and open() then uses a new tab.
+_ADDRESS_BAR_SCRIPT = r"""for id in $(desktop-run xdotool search --onlyvisible --class chromium 2>/dev/null | tac); do
+  p=$(desktop-run xprop -id "$id" WM_WINDOW_ROLE _NET_WM_STATE 2>/dev/null)
+  case "$p" in
+    *FULLSCREEN*) continue ;;
+    *'"browser"'*) ;;
+    *) continue ;;
+  esac
+  desktop-run xdotool windowactivate --sync "$id" || exit 1
+  desktop-run xwininfo -id "$id" | awk '/Absolute upper-left X/{x=$NF} /Absolute upper-left Y/{y=$NF} /Width:/{w=$NF}
+    END{if (w == "") exit 1; print x + int(w / 2), y + 62}'
+  exit
+done
+exit 1
 """
 
 # Starts the browser in the background and watches it for a second: a browser
@@ -399,7 +441,7 @@ def _open_script(url: str) -> str:
 
 def _no_desktop(e: APIError) -> APIError:
     if e.status == 501:
-        return NoDesktopError(e.status, str(e), e.code, getattr(e, "body", None))
+        return NoDesktopError(e.status, e.detail, e.code, e.body, retry_after=e.retry_after, request_id=e.request_id)
     return e
 
 

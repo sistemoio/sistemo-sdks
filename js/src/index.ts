@@ -18,7 +18,17 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the API refuses generic library UAs with a 403.
 // Browsers ignore attempts to set User-Agent and send their own, so this is a
 // no-op there.
-const USER_AGENT = "@sistemo/sdk/0.5.1";
+const USER_AGENT = "@sistemo/sdk/0.5.2";
+
+/**
+ * How long a read that answers JSON waits for its answer to START before it is
+ * sent again on a new connection. The API answers these within 30 s or with an
+ * error, so a longer silence is a dead connection: a network that changed under
+ * an open one (a VPN, a laptop that moved, a NAT that forgot it) drops its
+ * packets without closing it, and a status poll then hung for the whole
+ * `timeoutMs`, two minutes, while a new connection would have worked at once.
+ */
+const ANSWER_STARTS_WITHIN_MS = 45_000;
 
 /** One page of command output: the most the API gives in one answer. */
 const OUTPUT_PAGE = 1 << 20;
@@ -178,8 +188,8 @@ export class NoDesktopError extends APIError {}
 /** A desktop helper's action failed on the machine; `result.error` says which. */
 export class DesktopActionError extends SistemoError {
   readonly result: DesktopResult;
-  constructor(result: DesktopResult) {
-    super(result.error ? `action ${result.error.action} failed: ${result.error.message}` : "a desktop action failed");
+  constructor(result: DesktopResult, message?: string) {
+    super(message ?? (result.error ? `action ${result.error.action} failed: ${result.error.message}` : "a desktop action failed"));
     this.result = result;
   }
 }
@@ -535,6 +545,7 @@ export class Client {
   // `JSON.stringify(client)` all printed the full key into logs.
   readonly #apiKey: string;
   private readonly timeoutMs: number;
+  private readonly answerStartsWithinMs: number = ANSWER_STARTS_WITHIN_MS;
   private readonly maxRetries: number;
   private readonly retryBackoffMs: number;
   private readonly retryMaxBackoffMs: number;
@@ -637,7 +648,11 @@ export class Client {
     opts: RequestOptions,
   ): Promise<T> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const started = monotonicMs();
+    // Only a read that is retried when it fails gets the short limit.
+    const firstByte = method === "GET" && !opts.wantRaw && opts.maxRetries !== 0
+      ? Math.min(this.timeoutMs, this.answerStartsWithinMs) : this.timeoutMs;
+    let timer = setTimeout(() => controller.abort(), firstByte);
     let res: Response;
     let text = "";
     let data: Uint8Array | undefined;
@@ -659,6 +674,8 @@ export class Client {
         body: opts.rawBody ? (opts.rawBody as BodyInit) : body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
       });
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(), Math.max(1, started + this.timeoutMs - monotonicMs()));
       // ⚠ Keep the abort live through the body read. Clearing it when fetch()
       // resolves (headers only) left a hung body waiting on Node's default
       // undici bodyTimeout — 300 s. That is the slow-response hang.
@@ -2039,11 +2056,6 @@ export class SandboxDesktop {
     return toDesktopResult(rec);
   }
 
-  /** @internal A new boot draws a new desktop: the next action waits for it again. */
-  rebooted(): void {
-    this.ready = false;
-  }
-
   /**
    * Before the first action: wait for the desktop to come up. A new desktop
    * machine is running a moment before its desktop is. Waits once; after the
@@ -2058,7 +2070,7 @@ export class SandboxDesktop {
         if ((await this.status()).running) break;
       } catch (e) {
         if (e instanceof NoDesktopError) throw e; // nothing to wait for; open() would otherwise "succeed"
-        if (!(e instanceof DesktopNotRunningError)) break; // the action reports it
+        break; // any other answer: the action reports it
       }
       if (Date.now() >= deadline) break;
       await sleep(250);
@@ -2066,12 +2078,21 @@ export class SandboxDesktop {
     this.ready = true;
   }
 
-  /** Whether the desktop runs, its size and the pointer. */
+  /**
+   * Whether the desktop runs, its size and the pointer. `running` is false while
+   * a new machine's desktop is still starting (a few seconds) and when the
+   * desktop was stopped. The other calls wait for a starting desktop by themselves.
+   */
   async status(): Promise<DesktopResult> {
-    const rec = await noDesktop(() =>
-      this.client.request<Record<string, unknown>>("GET", `/v1/machines/${seg(this.id())}/desktop`),
-    );
-    return toDesktopResult(rec);
+    try {
+      const rec = await noDesktop(() =>
+        this.client.request<Record<string, unknown>>("GET", `/v1/machines/${seg(this.id())}/desktop`),
+      );
+      return toDesktopResult(rec);
+    } catch (e) {
+      if (!(e instanceof DesktopNotRunningError)) throw e;
+      return { running: false, width: 0, height: 0, cursor: { x: 0, y: 0 }, executed: 0, error: null, screenshot: null };
+    }
   }
 
   private async one(action: DesktopAction): Promise<DesktopResult> {
@@ -2151,11 +2172,12 @@ export class SandboxDesktop {
       throw new InvalidArgumentError("url must be a non-empty single-line string");
     }
     await this.waitReady();
-    if (opts.newTab === false && (await this.runScript(FOCUS_SCRIPT)).exitCode === 0) {
+    const bar = opts.newTab === false ? await this.addressBar() : null;
+    if (bar) {
       // Delete drops what the address bar completed from its history; without it
       // "/a" opened "/a/long/path".
       const done = await this.act([
-        { type: "key", keys: "ctrl+l" }, { type: "type", text: url },
+        { type: "click", x: bar[0], y: bar[1] }, { type: "key", keys: "ctrl+a" }, { type: "type", text: url },
         { type: "key", keys: "Delete" }, { type: "key", keys: "Return" },
       ]);
       if (done.error) throw new DesktopActionError(done);
@@ -2163,11 +2185,18 @@ export class SandboxDesktop {
     }
     const r = await this.runScript(openScript(url));
     if (r.exitCode !== 0) {
+      const why = r.stderr.trim() || `exit code ${r.exitCode}`;
       throw new DesktopActionError({
         running: true, width: 0, height: 0, cursor: { x: 0, y: 0 }, executed: 0,
-        error: { action: 0, message: r.stderr || "could not open the browser" }, screenshot: null,
-      });
+        error: { action: 0, message: why }, screenshot: null,
+      }, `the browser did not start: ${why}`);
     }
+  }
+
+  private async addressBar(): Promise<[number, number] | null> {
+    const r = await this.runScript(ADDRESS_BAR_SCRIPT);
+    const parts = r.exitCode === 0 ? r.stdout.trim().split(/\s+/) : [];
+    return parts.length === 2 ? [Number(parts[0]), Number(parts[1])] : null;
   }
 
   /**
@@ -2205,7 +2234,10 @@ export class SandboxDesktop {
         answers.set(b.id, toolResult(b, { text: b.name === "cursor_position" ? `X=${r.cursor.x}, Y=${r.cursor.y}` : "OK" }));
         done += n;
       }
-      if (!failed && shot) answers.set(shot.id, toolResult(shot, { image: r.screenshot }));
+      if (!failed && shot && !r.screenshot) { // it used to answer "OK", with no picture
+        answers.set(shot.id, toolResult(shot, { error: r.error?.message ?? "no screenshot was returned" }));
+        failed = true;
+      } else if (!failed && shot) answers.set(shot.id, toolResult(shot, { image: r.screenshot }));
       pending = [];
       actions = [];
     };
@@ -2263,9 +2295,34 @@ export class SandboxDesktop {
   }
 }
 
-/** Brings the open browser window to the front; exit 1 when there is none. */
-const FOCUS_SCRIPT = `id=$(desktop-run xdotool search --onlyvisible --class chromium 2>/dev/null | tail -n 1)
-[ -n "$id" ] && desktop-run xdotool windowactivate --sync "$id"
+/**
+ * Brings a browser window to the front and prints the middle of its address bar
+ * ("x y" on the screen); exit 1 when no window has one.
+ *
+ * ⚠ open() CLICKS the address bar; it does not press ctrl+l. Chromium offers a
+ * shortcut to the page first, so text typed right after ctrl+l went into the page
+ * until the page had declined it: the start of the URL was lost, and the rest was
+ * sent to a search engine. Measured on a real machine against a page that keeps
+ * its thread busy: ctrl+l 3 of 20 right, ctrl+l and a 0.3 s wait 4 of 20, a click
+ * 20 of 20. A click on the browser's own controls never passes through the page.
+ *
+ * 62 is the address bar's centre below the window's top. Pop-ups (role "pop-up")
+ * and full-screen windows have no such bar, and a click there would land in the
+ * page: they are skipped, and open() then uses a new tab.
+ */
+const ADDRESS_BAR_SCRIPT = String.raw`for id in $(desktop-run xdotool search --onlyvisible --class chromium 2>/dev/null | tac); do
+  p=$(desktop-run xprop -id "$id" WM_WINDOW_ROLE _NET_WM_STATE 2>/dev/null)
+  case "$p" in
+    *FULLSCREEN*) continue ;;
+    *'"browser"'*) ;;
+    *) continue ;;
+  esac
+  desktop-run xdotool windowactivate --sync "$id" || exit 1
+  desktop-run xwininfo -id "$id" | awk '/Absolute upper-left X/{x=$NF} /Absolute upper-left Y/{y=$NF} /Width:/{w=$NF}
+    END{if (w == "") exit 1; print x + int(w / 2), y + 62}'
+  exit
+done
+exit 1
 `;
 
 /**
@@ -2546,12 +2603,15 @@ export class Sandbox {
     const body: Record<string, unknown> = {
       name: opts.name ?? "",
       vcpus: opts.vcpus ?? 1,
-      // The desktop's measured floor is 2 GB; every other image keeps 1 GB.
-      memory_mb: opts.memoryMb ?? (opts.stack === "desktop" ? 2048 : 1024),
       rootfs_size_gb: opts.rootfsSizeGb ?? 10,
       stack: opts.stack ?? "base",
       metadata: opts.metadata ?? {},
     };
+    // The desktop's measured floor is 2 GB; every other image keeps 1 GB. Only the
+    // API knows which image a snapshot or a kept disk holds, so it picks there.
+    // Until 0.5.2 this sent 1 GB, and a desktop's clone ran short of memory.
+    if (opts.memoryMb !== undefined) body.memory_mb = opts.memoryMb;
+    else if (!opts.snapshotId && !opts.rootVolumeId) body.memory_mb = opts.stack === "desktop" ? 2048 : 1024;
     if (opts.rootVolumeId) body.root_volume_id = opts.rootVolumeId;
     if (opts.snapshotId) body.snapshot_id = opts.snapshotId;
     checkNetworkArgs(opts.network, opts.allow);
@@ -3012,7 +3072,7 @@ export class Sandbox {
     this.applyMachine(
       await this.client.request<{ state?: string }>("POST", `/v1/machines/${seg(this.id)}/stop`),
     );
-    this.desktop.rebooted();
+    this.desktop["ready"] = false; // a new boot draws a new desktop: wait for it again
     return this;
   }
 
@@ -3026,7 +3086,7 @@ export class Sandbox {
     this.applyMachine(
       await this.client.request<{ state?: string }>("POST", `/v1/machines/${seg(this.id)}/start`),
     );
-    this.desktop.rebooted();
+    this.desktop["ready"] = false; // a new boot draws a new desktop: wait for it again
     return this;
   }
 

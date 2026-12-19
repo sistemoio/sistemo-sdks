@@ -138,7 +138,7 @@ class Sandbox:
         server sets them so HTTPS clients trust the machine's own CA.
         """
         _check_network_args(network, allow)
-        if memory_mb is None:
+        if memory_mb is None and not (snapshot_id or root_volume_id):
             # The desktop's measured floor is 2 GB (three heavy pages leave ~1.1 GB
             # free; on 1 GB, 165 MB). Every other image keeps 1 GB, which the free
             # plan's per-machine maximum also allows.
@@ -147,11 +147,15 @@ class Sandbox:
         body: dict = {
             "name": name,
             "vcpus": vcpus,
-            "memory_mb": memory_mb,
             "rootfs_size_gb": rootfs_size_gb,
             "stack": stack,
             "metadata": metadata or {},
         }
+        # Only the API knows which image a snapshot or a kept disk holds, so it
+        # picks the memory: 2 GB for a desktop. Until 0.5.2 this sent 1 GB, and a
+        # desktop's clone ran short of memory with a few pages open.
+        if memory_mb is not None:
+            body["memory_mb"] = memory_mb
         # Boot from an existing (detached/preserved) root volume instead of a
         # fresh template clone. Size/stack come from the volume.
         if root_volume_id:

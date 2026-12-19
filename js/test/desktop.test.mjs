@@ -3,7 +3,7 @@ import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as sdk from "../dist/index.js";
@@ -258,12 +258,16 @@ describe("desktop", () => {
     let focus = 0;
     const d = new sdk.SandboxDesktop(client, () => "m1", async (x) => {
       ran.push(x);
-      return { exitCode: x.includes("windowactivate") ? focus : 0, stderr: "" };
+      return { exitCode: x.includes("windowactivate") ? focus : 0, stdout: "640 89\n", stderr: "" };
     });
     await d.open("https://example.com/a", { newTab: false });
     assert.equal(ran.length, 1);
-    assert.deepEqual(desktopCalls().at(-1)[2].actions.map((a) => a.keys ?? a.text),
-      ["ctrl+l", "https://example.com/a", "Delete", "Return"]);
+    // ⚠ A click on the address bar, never ctrl+l: the page sees a shortcut first,
+    // and the start of the URL was typed into it.
+    assert.deepEqual(desktopCalls().at(-1)[2].actions, [
+      { type: "click", x: 640, y: 89 }, { type: "key", keys: "ctrl+a" }, { type: "type", text: "https://example.com/a" },
+      { type: "key", keys: "Delete" }, { type: "key", keys: "Return" },
+    ]);
     st.failAt = 1;
     await assert.rejects(d.open("https://example.com/a", { newTab: false }), sdk.DesktopActionError);
     st.failAt = null;
@@ -273,6 +277,43 @@ describe("desktop", () => {
     await d.open("https://example.com/a", { newTab: false });
     assert.ok(ran[1].includes("setsid chromium-desktop 'https://example.com/a'"), ran[1]);
     assert.equal(desktopCalls().length, n);
+  });
+
+  it("a browser that cannot start says so", async () => {
+    const d = new sdk.SandboxDesktop(client, () => "m1", async () => ({ exitCode: 3, stdout: "", stderr: "no sandbox\n" }));
+    await assert.rejects(d.open("https://example.com"), { name: "DesktopActionError", message: "the browser did not start: no sandbox" });
+  });
+
+  it("a failed screenshot is an error to the model", async () => {
+    const real = sb.desktop.act.bind(sb.desktop);
+    sb.desktop.act = () => real([{ type: "wait", duration_ms: 1 }]);
+    const out = await sb.desktop.anthropic([
+      { type: "tool_use", id: "t1", name: "zoom", toolset_name: "computer", input: { region: [0, 0, 9000, 10] } },
+      { type: "tool_use", id: "t2", name: "left_click", toolset_name: "computer", input: { coordinate: [5, 6] } }]);
+    assert.deepEqual(out.map((r) => r.is_error), [true, true]);
+    assert.equal(out[0].content[0].text, "no screenshot was returned");
+  });
+
+  it("status is not running while the desktop starts", async () => {
+    st.starting = 1;
+    assert.equal((await sb.desktop.status()).running, false); // threw DesktopNotRunningError in 0.5.1
+    assert.equal((await sb.desktop.status()).running, true);
+  });
+
+  it("a clone lets the API choose the memory", async () => {
+    for (const o of [{ snapshotId: "s" }, { rootVolumeId: "v" }]) {
+      await sdk.Sandbox.create({ client, ...o });
+      assert.ok(!("memory_mb" in st.calls.at(-1)[2]));
+    }
+    await sdk.Sandbox.create({ client, snapshotId: "s", memoryMb: 512 });
+    assert.equal(st.calls.at(-1)[2].memory_mb, 512);
+  });
+
+  it("both SDKs run the same address bar script", () => {
+    const root = new URL("../..", import.meta.url).pathname;
+    const js = readFileSync(join(root, "js/src/index.ts"), "utf8").match(/ADDRESS_BAR_SCRIPT = String\.raw`([^`]+)`/)[1];
+    const py = readFileSync(join(root, "python/sistemo/desktop.py"), "utf8").match(/_ADDRESS_BAR_SCRIPT = r"""([\s\S]+?)"""/)[1];
+    assert.equal(js, py);
   });
 
   it("boot waits for the desktop again", async () => {
@@ -328,5 +369,33 @@ export const c: DesktopAction = { type: "mouse_up", y: 1 };
       const create = st.calls.filter((c) => c[0] === "POST" && c[1] === "/v1/machines").at(-1);
       assert.equal(create[2].memory_mb, want, JSON.stringify(opts));
     }
+  });
+});
+
+describe("a dead connection", () => {
+  it("a read moves to a new one; a write waits the whole timeout", async () => {
+    let silentMs = 0;
+    const seen = [];
+    const srv = http.createServer((req, res) => {
+      req.resume();
+      seen.push(req.method);
+      const wait = silentMs;
+      silentMs = 0;
+      setTimeout(() => { res.writeHead(200, { "Content-Type": "application/json" }); res.end("{}"); }, wait).unref();
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    try {
+      const c = new sdk.Client({ apiKey: "k", baseUrl: `http://127.0.0.1:${srv.address().port}`, retryBackoffMs: 1 });
+      assert.equal(c.answerStartsWithinMs, 45_000);
+      c.answerStartsWithinMs = 200;
+      silentMs = 4000;
+      const t = Date.now();
+      await c.request("GET", "/v1/a");
+      assert.ok(Date.now() - t < 3000, "the read waited for the dead connection");
+      assert.deepEqual(seen, ["GET", "GET"]);
+      silentMs = 800;
+      await c.request("POST", "/v1/x", {}, { idempotencyKey: "k" });
+      assert.deepEqual(seen, ["GET", "GET", "POST"]);
+    } finally { srv.closeAllConnections(); srv.close(); }
   });
 });

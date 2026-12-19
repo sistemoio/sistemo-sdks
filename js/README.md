@@ -442,6 +442,15 @@ After a failed action every later block answers "Not executed".
 
 ## Changelog
 
+### 0.5.2
+
+- `sb.desktop.open(url, { newTab: false })` always loads the whole URL. On a busy page the start of it could go into the page instead, and the rest to a search engine.
+- `sb.desktop.status()` returns `running` `false` while the desktop is still starting, instead of throwing `DesktopNotRunningError`.
+- A read whose connection has gone silent (a network that changed, a VPN) is sent again on a new one after 45 s, not after the whole timeout (120 s). Writes are unchanged.
+- A sandbox made from a snapshot or a kept disk gets its image's memory, 2 GB for a desktop, unless you pass `memoryMb`.
+- `sb.desktop.anthropic()` answers an error when a screenshot fails. It answered "OK" with no picture.
+- `NoDesktopError` no longer repeats its message, and a browser that cannot start says why.
+
 ### 0.5.1
 
 - `sb.desktop.open()` on a sandbox without a desktop throws `NoDesktopError`, like every other helper, and it throws `DesktopActionError` when the browser cannot start. Both used to report success.
