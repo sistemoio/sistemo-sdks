@@ -420,6 +420,22 @@ Actions: `click`, `move`, `drag`, `mouse_down`, `mouse_up`, `scroll`, `type`, `k
 - `NoDesktopError`: the sandbox has no desktop. `DesktopNotRunningError`: it was
   stopped; `sb.run("systemctl start sistemo-desktop")` starts it again.
 
+### A person watches, or helps
+
+```python
+link = sb.desktop.watch()                  # a private link to the screen, view only
+link = sb.desktop.allow_control()          # the link's holder gets the mouse and keyboard, 15 min
+print(link.url)                            # send it to the person; opens in a browser
+sb.desktop.status().control                # active, until
+sb.desktop.end_control()                   # take it back
+```
+
+While a person has control your actions wait for the hand-back (`rate_limit_wait`, 120 s by
+default), then raise `DesktopTakenOverError`; screenshots still work. Control also ends
+when its time is up, when nobody opens the link for 10 minutes, or 2 minutes after the
+person disconnects. ⚠ Whoever has a link
+sees everything on the screen, and your agent's screenshots show what the person does.
+
 ### With a model's computer-use tool
 
 ```python
@@ -434,6 +450,10 @@ The Claude adapter runs a turn's actions in as few calls as its screenshots allo
 After a failed action every later block answers "Not executed".
 
 ## Changelog
+
+### 0.6.0
+
+- `sb.desktop` `watch()`, `allow_control()` and `end_control()`: private links for a person to see a desktop, or to use its mouse and keyboard for a while. `status().control` says whether someone has control. New error: `DesktopTakenOverError` (a `RateLimitError`).
 
 ### 0.5.2
 

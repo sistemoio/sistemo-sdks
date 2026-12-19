@@ -13,7 +13,10 @@ from sistemo import (
     Client,
     DesktopActionError,
     DesktopNotRunningError,
+    DesktopTakenOverError,
+    InvalidArgumentError,
     NoDesktopError,
+    RateLimitError,
     Sandbox,
 )
 
@@ -25,6 +28,7 @@ class State:
         self.calls: list[tuple[str, str, dict]] = []
         self.fail_at = None  # index of the action that fails
         self.status = None  # (code, body) to answer instead
+        self.control = None  # what status says
         self.starting = 0  # status answers that say the desktop is still starting
 
 
@@ -61,13 +65,19 @@ class H(BaseHTTPRequestHandler):
                 return self.out(409, {"code": "desktop_not_running", "detail": "starting"})
             if ST.status:
                 return self.out(*ST.status)
+            if self.path.endswith("/links"):
+                port = 6080 if body["mode"] == "view" else 6081
+                return self.out(201, {"id": "abcdefghijklmnop", "port": port, "host": f"{port}-abcdefghijklmnop.sistemo.run",
+                                      "state": "active", "url": f"https://{port}-abcdefghijklmnop.sistemo.run/#sp=tok", "token": "tok"})
+            if self.path.endswith("/control"):
+                return self.out(204)
             acts = body.get("actions") or []
             cur = {"x": 0, "y": 0}
             for a in acts:
                 if "x" in a:
                     cur = {"x": a["x"], "y": a["y"]}
             res = {"running": True, "width": 1280, "height": 800, "cursor": cur,
-                   "executed": len(acts), "error": None, "screenshot": None}
+                   "executed": len(acts), "error": None, "screenshot": None, "control": ST.control}
             if ST.fail_at is not None and ST.fail_at < len(acts):
                 res["executed"] = ST.fail_at
                 res["error"] = {"action": ST.fail_at, "message": f"action {ST.fail_at}: X connection lost"}
@@ -444,6 +454,54 @@ esac
         ST.status = (409, {"code": "desktop_not_running", "detail": "stopped"})
         with self.assertRaises(DesktopNotRunningError):
             sb.desktop.click(1, 2)
+
+    # ── a person ───────────────────────────────────────────────────────
+    def test_links_for_a_person(self):
+        link = self.sb.desktop.watch()
+        self.assertEqual(desktop_calls()[-1], ("POST", "/v1/machines/m1/desktop/links", {"mode": "view", "expires_in": 3600}))
+        self.assertEqual((link.port, link.url), (6080, "https://6080-abcdefghijklmnop.sistemo.run/#sp=tok"))
+        self.assertNotIn("tok", repr(link))
+        link = self.sb.desktop.allow_control(expires_in=600)
+        self.assertEqual(desktop_calls()[-1][2], {"mode": "control", "expires_in": 600})
+        self.assertEqual(link.port, 6081)
+        self.sb.desktop.end_control()
+        self.assertEqual(desktop_calls()[-1][:2], ("DELETE", "/v1/machines/m1/desktop/control"))
+        n = len(desktop_calls())
+        for bad in (59, 3601, True, "900"):
+            with self.assertRaises(InvalidArgumentError):
+                self.sb.desktop.allow_control(expires_in=bad)
+        with self.assertRaises(InvalidArgumentError):
+            self.sb.desktop.watch(expires_in=86401)
+        self.assertEqual(len(desktop_calls()), n, "a refused lifetime was sent")
+
+    def test_links_are_not_made_twice(self):
+        ST.status = (503, {"code": "unavailable", "detail": "could not confirm that control started"})
+        with self.assertRaises(APIError):
+            self.sb.desktop.allow_control()
+        self.assertEqual(len(desktop_calls()), 1)
+
+    def test_taken_over(self):
+        ST.status = (429, {"code": "desktop_taken_over", "detail": "a person has control"})
+        c = Client(api_key="k", base_url=f"http://127.0.0.1:{self.srv.server_port}", rate_limit_wait=0, timeout=10)
+        self.addCleanup(c.close)
+        sb = Sandbox.connect("m1", client=c)
+        sb.desktop._ready = True
+        with self.assertRaises(DesktopTakenOverError) as e:
+            sb.desktop.click(1, 1)
+        self.assertIsInstance(e.exception, RateLimitError)  # what 0.5 raised
+        # Not on this account: an error that says so, never "update the agent".
+        ST.status = (501, {"code": "not_implemented", "detail": "taking control is not available on this account yet"})
+        with self.assertRaisesRegex(NoDesktopError, "not available on this account"):
+            sb.desktop.allow_control()
+
+    def test_status_says_who_has_control(self):
+        self.assertIsNone(self.sb.desktop.status().control)
+        ST.control = {"active": True, "until": "2026-12-19T14:32:00Z"}
+        c = self.sb.desktop.status().control
+        self.assertTrue(c.active)
+        self.assertEqual((c.until.hour, c.until.minute), (14, 32))
+        ST.control = {"active": False, "until": None}
+        self.assertEqual((self.sb.desktop.status().control.active, self.sb.desktop.status().control.until), (False, None))
 
     # ── create ─────────────────────────────────────────────────────────
     def test_desktop_sandbox_defaults_to_2_gb(self):

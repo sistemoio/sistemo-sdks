@@ -11,7 +11,7 @@ import * as sdk from "../dist/index.js";
 const PNG = Buffer.from("\x89PNG-fake", "latin1");
 const PNG64 = PNG.toString("base64");
 let st;
-const reset = () => { st = { calls: [], failAt: null, status: null, starting: 0 }; };
+const reset = () => { st = { calls: [], failAt: null, status: null, starting: 0, control: null }; };
 reset();
 
 const server = http.createServer((req, res) => {
@@ -36,10 +36,15 @@ const server = http.createServer((req, res) => {
         return send(409, { code: "desktop_not_running", detail: "starting" });
       }
       if (st.status) return send(st.status[0], st.status[1]);
+      if (req.url.endsWith("/links")) {
+        const port = body.mode === "view" ? 6080 : 6081;
+        return send(201, { id: "abcdefghijklmnop", port, host: `${port}-abcdefghijklmnop.sistemo.run`, state: "active", url: `https://${port}-abcdefghijklmnop.sistemo.run/#sp=tok`, token: "tok" });
+      }
+      if (req.url.endsWith("/control")) return send(204);
       const acts = body.actions ?? [];
       let cursor = { x: 0, y: 0 };
       for (const a of acts) if ("x" in a) cursor = { x: a.x, y: a.y };
-      const r = { running: true, width: 1280, height: 800, cursor, executed: acts.length, error: null, screenshot: null };
+      const r = { running: true, width: 1280, height: 800, cursor, executed: acts.length, error: null, screenshot: null, control: st.control };
       if (st.failAt !== null && st.failAt < acts.length) {
         r.executed = st.failAt;
         r.error = { action: st.failAt, message: `action ${st.failAt}: X connection lost` };
@@ -360,6 +365,36 @@ export const c: DesktopAction = { type: "mouse_up", y: 1 };
     s2.desktop.readyTimeoutMs = 300;
     st.status = [409, { code: "desktop_not_running", detail: "stopped" }];
     await assert.rejects(s2.desktop.click(1, 2), sdk.DesktopNotRunningError);
+  });
+
+  it("links for a person", async () => {
+    const view = await sb.desktop.watch();
+    assert.deepEqual(desktopCalls().at(-1), ["POST", "/v1/machines/m1/desktop/links", { mode: "view", expires_in: 3600 }]);
+    assert.deepEqual([view.port, view.url], [6080, "https://6080-abcdefghijklmnop.sistemo.run/#sp=tok"]);
+    assert.ok(!JSON.stringify(view).includes("tok"));
+    assert.equal((await sb.desktop.allowControl(600)).port, 6081);
+    assert.deepEqual(desktopCalls().at(-1)[2], { mode: "control", expires_in: 600 });
+    await sb.desktop.endControl();
+    assert.deepEqual(desktopCalls().at(-1).slice(0, 2), ["DELETE", "/v1/machines/m1/desktop/control"]);
+    const n = desktopCalls().length;
+    for (const bad of [59, 3601, 900.5, "900"]) await assert.rejects(sb.desktop.allowControl(bad), sdk.InvalidArgumentError);
+    await assert.rejects(sb.desktop.watch(86401), sdk.InvalidArgumentError);
+    assert.equal(desktopCalls().length, n, "a refused lifetime was sent");
+    st.status = [503, { code: "unavailable", detail: "could not confirm" }];
+    await assert.rejects(sb.desktop.allowControl(), sdk.APIError);
+    assert.equal(desktopCalls().length, n + 1, "a link was asked for twice");
+  });
+
+  it("a person has control", async () => {
+    st.control = { active: true, until: "2026-12-19T14:32:00Z" };
+    assert.deepEqual((await sb.desktop.status()).control, st.control);
+    st.status = [429, { code: "desktop_taken_over", detail: "a person has control" }];
+    const c = new sdk.Client({ apiKey: "k", baseUrl: `http://127.0.0.1:${server.address().port}`, rateLimitWaitMs: 0 });
+    const s2 = await sdk.Sandbox.connect("m1", { client: c });
+    s2.desktop.ready = true;
+    await assert.rejects(s2.desktop.click(1, 1), (e) => e instanceof sdk.DesktopTakenOverError && e instanceof sdk.RateLimitError);
+    st.status = [501, { code: "not_implemented", detail: "taking control is not available on this account yet" }];
+    await assert.rejects(s2.desktop.allowControl(), (e) => e instanceof sdk.NoDesktopError && /this account/.test(e.message));
   });
 
   it("a desktop sandbox defaults to 2 GB", async () => {

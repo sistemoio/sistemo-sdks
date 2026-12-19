@@ -19,10 +19,12 @@ import base64
 import shlex
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence
 
 from ._client import _seg
 from .errors import APIError, DesktopActionError, DesktopNotRunningError, InvalidArgumentError, NoDesktopError
+from .previews import Preview, _time
 
 if TYPE_CHECKING:  # pragma: no cover
     from .sandbox import Sandbox
@@ -54,6 +56,14 @@ class ActionError:
 
 
 @dataclass(frozen=True)
+class DesktopControl:
+    """Whether a person has the mouse and keyboard, and until when at most."""
+
+    active: bool
+    until: Optional[datetime] = None
+
+
+@dataclass(frozen=True)
 class DesktopResult:
     """The answer to one call. ``error`` is None when every action ran;
     otherwise it names the action that failed, and none after it ran."""
@@ -65,12 +75,15 @@ class DesktopResult:
     executed: int
     error: Optional[ActionError]
     screenshot: Optional[Screenshot]
+    # None when nobody can take control of this desktop.
+    control: Optional[DesktopControl] = None
 
     @classmethod
     def _from(cls, d: dict) -> "DesktopResult":
         cur = d.get("cursor") or {}
         err = d.get("error")
         shot = d.get("screenshot")
+        ctl = d.get("control")
         return cls(
             running=bool(d.get("running")),
             width=int(d.get("width") or 0),
@@ -84,6 +97,7 @@ class DesktopResult:
                 height=int(shot.get("height") or 0),
                 data=base64.b64decode(shot.get("data") or ""),
             ) if shot else None,
+            control=DesktopControl(bool(ctl.get("active")), _time(ctl.get("until"))) if ctl else None,
         )
 
 
@@ -196,6 +210,49 @@ class Desktop:
         except APIError as e:
             raise _no_desktop(e) from None
         return DesktopResult._from(rec)
+
+    # ── a person ───────────────────────────────────────────────────────
+    def watch(self, expires_in: int = 3600) -> Preview:
+        """A private link for a person to see the screen: open ``link.url`` in a
+        browser. View only: the machine ignores the mouse and keyboard of it.
+
+        ⚠ Whoever has the link sees everything on the screen.
+        """
+        return self._link("view", expires_in, 86400)
+
+    def allow_control(self, expires_in: int = 900) -> Preview:
+        """Let a person use the mouse and keyboard, through the private link this
+        returns, for at most ``expires_in`` seconds (an hour at most).
+
+        Your own actions pause at once: they wait for the hand-back
+        (``rate_limit_wait``, 120 s by default), then raise
+        :class:`DesktopTakenOverError`. Screenshots still work, and show what the
+        person does. It ends when you call :meth:`end_control`, when the time is
+        up, when nobody opens the link for 10 minutes, or 2 minutes after the
+        person disconnects.
+        """
+        return self._link("control", expires_in, 3600)
+
+    def end_control(self) -> None:
+        """Take the desktop back. The control links stop working. Succeeds when
+        nobody has control."""
+        try:
+            self._sb._client.request("DELETE", f"/v1/machines/{_seg(self._sb.id)}/desktop/control")
+        except APIError as e:
+            raise _no_desktop(e) from None
+
+    def _link(self, mode: str, expires_in: int, most: int) -> Preview:
+        if isinstance(expires_in, bool) or not isinstance(expires_in, int) or not 60 <= expires_in <= most:
+            raise InvalidArgumentError(f"expires_in must be 60 to {most} seconds, got {expires_in!r}")
+        self._wait_ready()
+        try:
+            # ⚠ Not retried, as for sb.preview(): a second link would be one nobody
+            # holds the token of.
+            rec = self._sb._client.request("POST", f"/v1/machines/{_seg(self._sb.id)}/desktop/links",
+                                           {"mode": mode, "expires_in": expires_in}, max_retries=0)
+        except APIError as e:
+            raise _no_desktop(e) from None
+        return Preview._from(rec)
 
     # ── helpers: one call each, raising if the action fails ─────────────
     def _one(self, action: dict) -> DesktopResult:

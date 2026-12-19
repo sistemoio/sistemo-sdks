@@ -137,8 +137,9 @@ class DesktopNotRunningError(APIError):
 
 
 class NoDesktopError(APIError):
-    """501 from a desktop call — this sandbox has no desktop. Create it with
-    ``Sandbox(stack="desktop")``."""
+    """501 from a desktop call — this sandbox has no desktop (create it with
+    ``Sandbox(stack="desktop")``), or its desktop cannot do this: the message says
+    which."""
 
 
 class DesktopActionError(SistemoError):
@@ -195,6 +196,12 @@ class ExecStartUnconfirmed(APIError):
 
 class RateLimitError(APIError):
     """429 — slow down."""
+
+
+class DesktopTakenOverError(RateLimitError):
+    """429 `desktop_taken_over` — a person has control of the desktop, so nothing
+    ran. Raised after waiting ``rate_limit_wait`` for them to hand it back
+    (120 s by default). ``sb.desktop.screenshot()`` works meanwhile."""
 
 
 class TooManyExecsError(APIError):
@@ -353,6 +360,8 @@ def api_error(
     if status == 410:
         return GoneError(status, detail, code, body, **kw)
     if status == 429:
+        if code == "desktop_taken_over":
+            return DesktopTakenOverError(status, detail, code, body, **kw)
         return RateLimitError(status, detail, code, body, **kw)
     if status == 409:
         if code == "too_many_execs":
