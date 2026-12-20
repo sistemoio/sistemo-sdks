@@ -68,7 +68,7 @@ class H(BaseHTTPRequestHandler):
             if self.path.endswith("/links"):
                 port = 6080 if body["mode"] == "view" else 6081
                 return self.out(201, {"id": "abcdefghijklmnop", "port": port, "host": f"{port}-abcdefghijklmnop.sistemo.run",
-                                      "state": "active", "url": f"https://{port}-abcdefghijklmnop.sistemo.run/#sp=tok", "token": "tok"})
+                                      "state": "active", "purpose": f"desktop_{body['mode']}", "url": f"https://{port}-abcdefghijklmnop.sistemo.run/#sp=tok", "token": "tok"})
             if self.path.endswith("/control"):
                 return self.out(204)
             acts = body.get("actions") or []
@@ -460,6 +460,7 @@ esac
         link = self.sb.desktop.watch()
         self.assertEqual(desktop_calls()[-1], ("POST", "/v1/machines/m1/desktop/links", {"mode": "view", "expires_in": 3600}))
         self.assertEqual((link.port, link.url), (6080, "https://6080-abcdefghijklmnop.sistemo.run/#sp=tok"))
+        self.assertEqual(link.purpose, "desktop_view")
         self.assertNotIn("tok", repr(link))
         link = self.sb.desktop.allow_control(expires_in=600)
         self.assertEqual(desktop_calls()[-1][2], {"mode": "control", "expires_in": 600})
@@ -502,6 +503,20 @@ esac
         self.assertEqual((c.until.hour, c.until.minute), (14, 32))
         ST.control = {"active": False, "until": None}
         self.assertEqual((self.sb.desktop.status().control.active, self.sb.desktop.status().control.until), (False, None))
+
+    def test_rate_limit_wait_on_the_sandbox(self):
+        kw = {"api_key": "k", "base_url": f"http://127.0.0.1:{self.srv.server_port}"}
+        for wait, want in ((None, 120.0), (3, 3), (0, 0)):
+            for sb in (Sandbox(stack="desktop", rate_limit_wait=wait, **kw), Sandbox.connect("m1", rate_limit_wait=wait, **kw)):
+                self.assertEqual(sb._client.rate_limit_wait, want)
+                sb._client.close()
+        # It reaches the call: 0 raises at once instead of after two minutes.
+        ST.status = (429, {"code": "desktop_taken_over", "detail": "a person has control"})
+        sb = Sandbox.connect("m1", rate_limit_wait=0, **kw)
+        self.addCleanup(sb._client.close)
+        sb.desktop._ready = True
+        with self.assertRaises(DesktopTakenOverError):
+            sb.desktop.click(1, 1)
 
     # ── create ─────────────────────────────────────────────────────────
     def test_desktop_sandbox_defaults_to_2_gb(self):
