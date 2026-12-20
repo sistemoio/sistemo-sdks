@@ -18,7 +18,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the API refuses generic library UAs with a 403.
 // Browsers ignore attempts to set User-Agent and send their own, so this is a
 // no-op there.
-const USER_AGENT = "@sistemo/sdk/0.6.1";
+const USER_AGENT = "@sistemo/sdk/0.7.0";
 
 /**
  * How long a read that answers JSON waits for its answer to START before it is
@@ -1178,8 +1178,180 @@ const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 /**
  * Size of one PUT, and how often a read starts over when the file changes
  * underneath it. Tests make the part small.
+ *
+ * A file with more than `parallelFrom` left to send asks whether its parts may go
+ * at once. ⚠ Each connection then starts with `minPart` and grows only with the
+ * speed it measured: eight large parts sharing a slow line would each outlast the
+ * request timeout, where one at a time would not. `window` is how far past the
+ * first missing byte parts are sent.
  */
-export const fileTransfer = { partBytes: 8 << 20, readTries: 3 };
+export const fileTransfer = {
+  partBytes: 8 << 20, readTries: 3,
+  parallelFrom: 4 << 20, minPart: 1 << 20, maxPart: 4 << 20, partMs: 4_000, window: 64 << 20, backOffMs: 5_000,
+  // Connections beyond each upload's own, for the whole process. An account may
+  // have 16 transfers at once, so a program that already runs many uploads must
+  // not multiply them.
+  extraConnections: 7,
+};
+
+type FilePart = { start: number; data: Uint8Array };
+type PutPart = (
+  offset: number, data: Uint8Array, final: boolean, opts?: { rateLimitWaitMs?: number },
+) => Promise<{ file: FileInfo | null; parallel?: boolean }>;
+
+/** A refusal that holds for the whole upload, rather than an interruption. */
+const isRefusal = (e: unknown) => e instanceof APIError && e.status >= 400 && e.status < 500 && e.status !== 429;
+
+/**
+ * One upload: sends the bytes from `acked` to `total`, then the final request.
+ * `read` returns the next n bytes of the source and is never called twice at once.
+ */
+class FileUpload {
+  private next: number; // the first byte nobody has taken
+  private sent: number; // bytes answered, in any order
+  private reported: number;
+  private readonly ahead = new Map<number, number>(); // answered past a missing part: start -> end
+  private again: FilePart[] = []; // parts a helper gave back
+  private stopped = false;
+  private failed = false;
+  private error: unknown;
+  private reading: Promise<unknown> = Promise.resolve();
+  private wakers: (() => void)[] = [];
+
+  constructor(
+    private readonly put: PutPart,
+    private readonly read: (offset: number, n: number) => Promise<Uint8Array>,
+    /** Where a resumed upload can go on. */
+    public acked: number,
+    private readonly total: number,
+    private readonly check: (acked: number) => void = () => {},
+    private readonly onProgress?: (sent: number, total: number) => void,
+  ) {
+    this.next = this.sent = this.reported = acked;
+  }
+
+  /** Resolves to the answer of the final request. */
+  async run(): Promise<{ file: FileInfo | null }> {
+    if (this.total - this.acked > fileTransfer.parallelFrom) {
+      this.check(this.acked);
+      // An empty part opens the upload, and its answer says whether the sandbox
+      // takes the others in any order. One with an older agent does not.
+      if ((await this.put(this.acked, new Uint8Array(0), false)).parallel === true) {
+        await this.atOnce();
+        return this.put(this.total, new Uint8Array(0), true);
+      }
+    }
+    for (;;) {
+      this.check(this.acked);
+      const data = await this.read(this.acked, Math.min(fileTransfer.partBytes, this.total - this.acked));
+      const final = this.acked + data.length === this.total;
+      const out = await this.put(this.acked, data, final);
+      this.acked += data.length;
+      this.onProgress?.(this.acked, this.total);
+      if (final) return out;
+    }
+  }
+
+  private wake() {
+    const w = this.wakers;
+    this.wakers = [];
+    for (const f of w) f();
+  }
+
+  private wait(ms?: number): Promise<void> {
+    return new Promise((resolve) => {
+      const t = ms === undefined ? undefined : setTimeout(resolve, ms);
+      this.wakers.push(() => { clearTimeout(t); resolve(); });
+    });
+  }
+
+  private async atOnce(): Promise<void> {
+    const helpers: Promise<void>[] = [];
+    try {
+      while (helpers.length < Math.ceil((this.total - this.acked) / fileTransfer.minPart) - 1 && fileTransfer.extraConnections > 0) {
+        fileTransfer.extraConnections--;
+        helpers.push(this.help().finally(() => { fileTransfer.extraConnections++; }));
+      }
+      let size = fileTransfer.minPart;
+      for (;;) {
+        this.check(this.acked);
+        if (this.sent > this.reported) this.onProgress?.((this.reported = this.sent), this.total);
+        const part = await this.pick(size);
+        if (this.failed) throw this.error;
+        if (this.acked === this.total) break;
+        if (part) size = await this.send(part);
+        else await this.wait(500); // the helpers have the rest
+      }
+      if (this.sent > this.reported) this.onProgress?.((this.reported = this.sent), this.total);
+    } finally {
+      this.stopped = true;
+      this.wake();
+      await this.reading; // the caller closes the file next
+    }
+  }
+
+  private async help(): Promise<void> {
+    let size = fileTransfer.minPart;
+    for (;;) {
+      const part = await this.pick(size);
+      if (!part) {
+        if (this.stopped || this.failed || this.next === this.total) return;
+        await this.wait();
+        continue;
+      }
+      try {
+        size = await this.send(part, { rateLimitWaitMs: 0 });
+      } catch (e) {
+        // The part goes back, whatever went wrong. The upload's own loop sends it,
+        // waits and retries as always, and throws if it is refused there too.
+        this.again.push(part);
+        this.wake();
+        if (!(e instanceof APIError) || e.status !== 429) return;
+        const until = monotonicMs() + fileTransfer.backOffMs;
+        while (!this.stopped && monotonicMs() < until) await this.wait(until - monotonicMs());
+      }
+    }
+  }
+
+  private fail(e: unknown) {
+    if (!this.failed) [this.failed, this.error] = [true, e];
+    this.wake();
+  }
+
+  /** The next part to send, or undefined when there is none to take now. */
+  private async pick(size: number): Promise<FilePart | undefined> {
+    // The source is read in order, one reader at a time.
+    const turn = this.reading.then(async () => {
+      if (this.stopped || this.failed) return undefined;
+      if (this.again.length) {
+        this.again.sort((a, b) => a.start - b.start);
+        return this.again.shift();
+      }
+      const start = this.next;
+      if (start === this.total || start >= this.acked + fileTransfer.window) return undefined;
+      const data = await this.read(start, Math.min(size, this.total - start));
+      this.next += data.length;
+      return { start, data };
+    }).catch((e) => { this.fail(e); return undefined; });
+    this.reading = turn;
+    return turn;
+  }
+
+  /** Sends a part; resolves to the size this connection's next one should have. */
+  private async send({ start, data }: FilePart, opts?: { rateLimitWaitMs?: number }): Promise<number> {
+    const began = monotonicMs();
+    await this.put(start, data, false, opts);
+    this.sent += data.length;
+    this.ahead.set(start, start + data.length);
+    for (let end; (end = this.ahead.get(this.acked)) !== undefined; ) {
+      this.ahead.delete(this.acked);
+      this.acked = end;
+    }
+    this.wake();
+    const grown = Math.floor((data.length / Math.max(monotonicMs() - began, 1)) * fileTransfer.partMs);
+    return Math.max(fileTransfer.minPart, Math.min(fileTransfer.maxPart, grown));
+  }
+}
 
 async function sha256Hex(data: Uint8Array): Promise<string> {
   let subtle = globalThis.crypto?.subtle;
@@ -1253,29 +1425,21 @@ export class SandboxFiles {
   }
 
   private async writeBytes(path: string, data: Uint8Array, opts: WriteFileOptions): Promise<FileInfo> {
-    const uploadId = newIdempotencyKey();
-    let offset = 0;
-    for (;;) {
-      const part = data.subarray(offset, offset + fileTransfer.partBytes);
-      const final = offset + part.length === data.length;
-      // Safe to retry: the same bytes at the same offset of the same upload_id
-      // are never written twice.
-      const out = await this.client.request<{ file: FileInfo | null }>(
-        "PUT",
-        this.url("/content", {
-          path, upload_id: uploadId, offset, final,
-          if_absent: opts.ifAbsent, if_sha256: opts.ifSha256, mode: opts.mode,
-        }),
-        undefined,
-        { rawBody: part },
-      );
-      offset += part.length;
-      if (!final) continue;
-      if (!out.file || out.file.sha256 !== (await sha256Hex(data))) {
-        throw new FileIntegrityError(`${path}: the file written does not have the hash of the data sent`);
-      }
-      return out.file;
+    const read = async (pos: number, n: number) => data.subarray(pos, pos + n);
+    const out = await new FileUpload(this.putter(path, newIdempotencyKey(), opts), read, 0, data.length).run();
+    if (!out.file || out.file.sha256 !== (await sha256Hex(data))) {
+      throw new FileIntegrityError(`${path}: the file written does not have the hash of the data sent`);
     }
+    return out.file;
+  }
+
+  private putter(path: string, uploadId: string, opts: WriteFileOptions): PutPart {
+    // Safe to retry: the same bytes at the same offset of the same upload_id
+    // are never written twice.
+    return (offset, data, final, extra) => this.client.request("PUT", this.url("/content", {
+      path, upload_id: uploadId, offset, final,
+      if_absent: opts.ifAbsent, if_sha256: opts.ifSha256, mode: opts.mode,
+    }), undefined, { ...extra, rawBody: data });
   }
 
   /**
@@ -1352,6 +1516,9 @@ export class SandboxFiles {
   /**
    * Upload a local file of any size (up to 5 GiB) without loading it.
    *
+   * Its parts go over up to 8 connections at once when the sandbox's agent takes
+   * them that way (up to 32 MiB in memory), and one by one otherwise.
+   *
    * When the transfer stops — the network, or `signal` — it throws
    * {@link TransferError}; pass that back as `resume` to go on from there.
    * Refusals (a failed condition, a full disk) throw as usual.
@@ -1365,7 +1532,7 @@ export class SandboxFiles {
     const { open } = await nodeModule("node:fs/promises");
     const { createHash } = await nodeModule("node:crypto");
     const uploadId = opts.resume?.uploadId ?? newIdempotencyKey();
-    let offset = opts.resume?.offset ?? 0;
+    const offset = opts.resume?.offset ?? 0;
     const hash = createHash("sha256");
     const f = await open(localPath, "r");
     try {
@@ -1382,34 +1549,34 @@ export class SandboxFiles {
       };
       // The part already sent still counts in the hash.
       for (let pos = 0; pos < offset; pos += 1 << 20) hash.update(await readAt(pos, Math.min(1 << 20, offset - pos)));
-      for (;;) {
-        if (opts.signal?.aborted) {
-          throw new TransferCancelled(`upload of ${path} cancelled at ${offset} of ${total} bytes`, uploadId, offset);
-        }
-        const part = await readAt(offset, Math.min(fileTransfer.partBytes, total - offset));
-        const final = offset + part.length === total;
-        let out: { file: FileInfo | null };
-        try {
-          out = await this.client.request("PUT", this.url("/content", {
-            path, upload_id: uploadId, offset, final,
-            if_absent: opts.ifAbsent, if_sha256: opts.ifSha256, mode: opts.mode,
-          }), undefined, { rawBody: part });
-        } catch (e) {
-          // A 4xx other than a rate limit is an answer; anything else left the
-          // upload where it was, and it can go on.
-          if (e instanceof InvalidArgumentError || !(e instanceof SistemoError)) throw e;
-          if (e instanceof APIError && e.status >= 400 && e.status < 500 && e.status !== 429) throw e;
-          throw new TransferError(`upload of ${path} stopped at ${offset} of ${total} bytes: ${e.message}`, uploadId, offset, { cause: e });
-        }
-        hash.update(part);
-        offset += part.length;
-        opts.onProgress?.(offset, total);
-        if (!final) continue;
-        if (!out.file || out.file.sha256 !== hash.digest("hex")) {
-          throw new FileIntegrityError(`${path}: the file written does not have the hash of the data sent`);
-        }
-        return out.file;
+      const up = new FileUpload(
+        this.putter(path, uploadId, opts),
+        async (pos, n) => {
+          const part = await readAt(pos, n);
+          hash.update(part);
+          return part;
+        },
+        offset, total,
+        (acked) => {
+          if (opts.signal?.aborted) {
+            throw new TransferCancelled(`upload of ${path} cancelled at ${acked} of ${total} bytes`, uploadId, acked);
+          }
+        },
+        opts.onProgress,
+      );
+      let out: { file: FileInfo | null };
+      try {
+        out = await up.run();
+      } catch (e) {
+        // A refusal is an answer; anything else left the upload where it was, and
+        // it can go on.
+        if (e instanceof InvalidArgumentError || e instanceof TransferCancelled || !(e instanceof SistemoError) || isRefusal(e)) throw e;
+        throw new TransferError(`upload of ${path} stopped at ${up.acked} of ${total} bytes: ${e.message}`, uploadId, up.acked, { cause: e });
       }
+      if (!out.file || out.file.sha256 !== hash.digest("hex")) {
+        throw new FileIntegrityError(`${path}: the file written does not have the hash of the data sent`);
+      }
+      return out.file;
     } finally {
       await f.close();
     }

@@ -13,6 +13,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +21,7 @@ from urllib.parse import parse_qs, urlparse
 
 import sistemo
 from sistemo import Client, NotFoundError, Sandbox
+from sistemo import _upload as upload_mod
 from sistemo import files as files_mod
 
 PAGE = 1000
@@ -41,6 +43,53 @@ class State:
         self.missing_dir = None
         self.batches = []
         self.batch_room = 4 << 20
+        self.parallel = None  # a Parallel when the sandbox takes parts in any order
+
+
+class Parallel:
+    """A sandbox that takes parts in any order, as the guest agent does."""
+
+    def __init__(self, at_once=99, delay=0.02):
+        self.lock = threading.Lock()
+        self.at_once, self.delay = at_once, delay
+        self.running = self.most = self.limited = 0
+        self.ranges: dict[int, bytes] = {}
+        self.refuse: dict[int, tuple[int, str]] = {}  # offset -> answer, every time
+        self.slow: dict[int, float] = {}
+        self.drop: dict[int, int] = {}  # offset -> how many times its connection dies
+
+    def put(self, h, q, body):
+        off, final = int(q["offset"]), bool(q.get("final"))
+        with self.lock:
+            self.running += 1
+            self.most = max(self.most, self.running)
+            over = self.running > self.at_once
+            self.limited += over
+        try:
+            if over:
+                return h.out(429, {"code": "rate_limited", "detail": "x"}, {"Retry-After": "0"})
+            time.sleep(self.slow.get(off, self.delay))
+            if off in self.refuse:
+                return h.err(*self.refuse[off])
+            if self.drop.get(off):
+                self.drop[off] -= 1
+                h.close_connection = True
+                return h.connection.close()
+            with self.lock:
+                if body:
+                    self.ranges[off] = body
+                data = b""
+                while len(data) in self.ranges:
+                    data += self.ranges[len(data)]
+                if final and (len(data) != off + len(body) or sum(map(len, self.ranges.values())) != len(data)):
+                    return h.err(409, "upload_conflict")
+                if final:
+                    ST.files[q["path"]] = data
+            h.out(200, {"upload_id": q["upload_id"], "next_offset": off + len(body), "parallel": not final,
+                        "file": h.info(q["path"], True) if final else None})
+        finally:
+            with self.lock:
+                self.running -= 1
 
 
 ST = State()
@@ -88,6 +137,8 @@ class H(BaseHTTPRequestHandler):
             return self.err(404, "file_not_found")
         if self.command == "PUT":
             ST.puts.append({**q, "n": len(body), "type": self.headers["Content-Type"]})
+            if ST.parallel:
+                return ST.parallel.put(self, q, body)
             off = int(q["offset"])
             data = ST.parts.get(q["upload_id"], b"")[:off] + body
             ST.parts[q["upload_id"]] = data
@@ -316,6 +367,204 @@ class FilesTest(unittest.TestCase):
         ST.fail = [(409, {"code": "machine_disk_full", "detail": "x"})]
         with self.assertRaises(sistemo.NotEnoughSpaceError):  # an answer, not an interruption
             self.f.upload(src, "/b")
+
+    # --- parts at once ---
+
+    def at_once(self, **kw):
+        for name, v in {"PARALLEL_FROM": 300, "MIN_PART": 100, "MAX_PART": 100, "BACK_OFF": 0.05}.items():
+            self.addCleanup(setattr, upload_mod, name, getattr(upload_mod, name))
+            setattr(upload_mod, name, v)
+        ST.parallel = Parallel(**kw)
+        return ST.parallel
+
+    def src(self, n):
+        src = os.path.join(self.tmp(), "src")
+        data = os.urandom(n)
+        with open(src, "wb") as f:
+            f.write(data)
+        return src, data
+
+    def no_helpers_left(self):
+        deadline = time.monotonic() + 5
+        while [t for t in threading.enumerate() if t.name == "sistemo-upload"]:
+            self.assertLess(time.monotonic(), deadline, "a helper never ended")
+            time.sleep(0.01)
+        self.assertEqual(upload_mod._extra._value, 7)
+
+    def test_parts_go_at_once_when_the_sandbox_takes_them(self):
+        p = self.at_once()
+        src, data = self.src(3050)
+        seen = []
+        info = self.f.upload(src, "/a", on_progress=lambda s, t: seen.append((s, threading.current_thread().name)))
+        self.assertEqual((ST.files["/a"], info.sha256), (data, hashlib.sha256(data).hexdigest()))
+        self.assertGreater(p.most, 4)
+        self.assertLessEqual(p.most, 8)
+        self.assertEqual([s for s, _ in seen], sorted({s for s, _ in seen}))
+        self.assertEqual(seen[-1][0], 3050)
+        self.assertEqual({n for _, n in seen}, {threading.current_thread().name})
+        self.assertEqual((ST.puts[0]["offset"], ST.puts[0]["n"], ST.puts[0].get("final")), ("0", 0, None))
+        self.assertEqual([x["n"] for x in ST.puts if x.get("final")], [0])  # last, and after every part
+        self.assertTrue(ST.puts[-1].get("final"))
+        self.no_helpers_left()
+        ST.puts.clear()
+        p.ranges.clear()
+        self.f.write("/b", data)
+        self.assertEqual(ST.files["/b"], data)
+        self.no_helpers_left()
+
+    def test_a_sandbox_that_needs_the_parts_in_order_gets_them_in_order(self):
+        self.at_once()
+        ST.parallel = None  # its answers do not say "parallel"
+        self.small_parts()
+        src, data = self.src(450)
+        self.f.upload(src, "/a")
+        self.assertEqual(ST.files["/a"], data)
+        self.assertEqual([(x["offset"], x["n"]) for x in ST.puts],
+                         [("0", 0), ("0", 100), ("100", 100), ("200", 100), ("300", 100), ("400", 50)])
+
+    def test_too_many_at_once_slows_the_upload_and_does_not_fail_it(self):
+        p = self.at_once(at_once=2)
+        src, data = self.src(3000)
+        self.f.upload(src, "/a")
+        self.assertEqual(ST.files["/a"], data)
+        self.assertGreater(p.limited, 0)
+        self.no_helpers_left()
+
+    def test_many_uploads_share_the_extra_connections(self):
+        p = self.at_once()
+        data = os.urandom(1200)
+        errs = []
+
+        def one(i):
+            try:
+                self.f.write(f"/{i}", data)
+            except Exception as e:
+                errs.append(e)
+            finally:
+                self.c.close()
+
+        each: dict[str, Parallel] = {}
+
+        def put(h, q, body):  # one set of ranges per upload, one count of what runs
+            with p.lock:
+                mine = each.setdefault(q["upload_id"], Parallel())
+                p.running += 1
+                p.most = max(p.most, p.running)
+            try:
+                mine.put(h, q, body)
+            finally:
+                with p.lock:
+                    p.running -= 1
+
+        p.put = put
+        ts = [threading.Thread(target=one, args=(i,)) for i in range(6)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(errs, [])
+        self.assertEqual({ST.files[f"/{i}"] for i in range(6)}, {data})
+        self.assertLessEqual(p.most, 6 + 7)
+        self.no_helpers_left()
+
+    def test_a_connection_that_fails_costs_nothing_but_time(self):
+        p = self.at_once()
+        real, failed = self.c.request, []
+
+        def request(*a, **kw):
+            if threading.current_thread().name == "sistemo-upload":
+                # A helper never sits in a queue that the uploads themselves are in.
+                self.assertEqual(kw["_rate_limit_wait"], 0)
+                if len(failed) == 3:
+                    return real(*a, **kw)
+                failed.append(a[1])
+                raise sistemo.SistemoError("connection error: reset")
+            return real(*a, **kw)
+
+        src, data = self.src(3000)
+        with mock.patch.object(self.c, "request", request):
+            self.f.upload(src, "/a")
+        self.assertEqual((ST.files["/a"], len(failed)), (data, 3))
+        p.drop = {700: 1, 1500: 1}  # a real one, which the client repeats itself
+        p.ranges.clear()
+        self.f.upload(src, "/b")
+        self.assertEqual((ST.files["/b"], p.drop), (data, {700: 0, 1500: 0}))
+        self.no_helpers_left()
+
+    def test_an_upload_at_once_stops_and_resumes(self):
+        p = self.at_once()
+        p.refuse = {900: (503, "unavailable")}
+        p.slow = {800: 0.2, 900: 0.4}  # 800 lands when much of what follows 900 has, and before 900 fails
+        src, data = self.src(3000)
+        with self.assertRaises(sistemo.TransferError) as cm:
+            self.f.upload(src, "/a")
+        # ⚠ Never past a missing part, whatever arrived after it. Lower is possible:
+        # a part before it may still be on its way.
+        self.assertTrue(0 < cm.exception.offset <= 900, cm.exception.offset)
+        self.assertNotIn("/a", ST.files)
+        self.no_helpers_left()
+        p.refuse = {}
+        ST.puts.clear()
+        info = self.f.upload(src, "/a", resume=cm.exception)
+        self.assertEqual((ST.files["/a"], info.sha256), (data, hashlib.sha256(data).hexdigest()))
+        self.assertEqual(min(int(x["offset"]) for x in ST.puts), cm.exception.offset)
+        self.no_helpers_left()
+
+    def test_a_refusal_ends_an_upload_at_once(self):
+        p = self.at_once()
+        p.refuse = {900: (409, "machine_disk_full")}
+        src, _ = self.src(20000)
+        with self.assertRaises(sistemo.NotEnoughSpaceError):
+            self.f.upload(src, "/a")
+        self.no_helpers_left()
+        self.assertLess(len(ST.puts), 60)  # it did not send the rest
+
+    def test_cancel_and_a_changed_source_stop_every_connection(self):
+        self.at_once()
+        src, _ = self.src(20000)
+        stop = threading.Event()
+        with self.assertRaises(sistemo.TransferCancelled) as cm:
+            self.f.upload(src, "/a", cancel=stop, on_progress=lambda s, t: s >= 1000 and stop.set())
+        self.assertGreater(cm.exception.offset, 0)
+        self.no_helpers_left()
+        upload_mod.MIN_PART = upload_mod.MAX_PART = 20_000  # a file larger than Python reads ahead
+        src, _ = self.src(800_000)
+        with self.assertRaises(sistemo.InvalidArgumentError):
+            self.f.upload(src, "/b", on_progress=lambda s, t: os.truncate(src, 1500))
+        self.assertNotIn("/b", ST.files)
+        self.no_helpers_left()
+
+    def test_a_source_that_fails_once_is_not_read_on(self):
+        self.at_once()
+        for who in ("sistemo-upload", threading.current_thread().name):
+            failed = []
+
+            def read(n):
+                time.sleep(0.002)
+                if threading.current_thread().name == who and not failed:
+                    failed.append(n)
+                    raise OSError("read error")
+                return b"x" * n
+
+            def put(offset, data, final, **options):
+                time.sleep(0.01)
+                self.assertFalse(final)
+                return {"parallel": True}
+
+            with self.assertRaises(OSError):
+                upload_mod.Upload(self.c, put, read, 0, 20000, 100).run()
+            self.no_helpers_left()
+
+    def test_parts_stay_small_on_a_slow_connection(self):
+        self.at_once(delay=0.1)
+        upload_mod.MAX_PART, upload_mod.PART_SECONDS = 800, 0.1
+        src, _ = self.src(3000)
+        self.f.upload(src, "/slow")
+        self.assertLessEqual(max(x["n"] for x in ST.puts), 110)
+        ST.parallel = Parallel(delay=0)
+        ST.puts.clear()
+        src, data = self.src(9000)
+        self.f.upload(src, "/fast")
+        self.assertEqual(ST.files["/fast"], data)
+        self.assertGreater(max(x["n"] for x in ST.puts), 110)
 
     def test_a_failed_download_leaves_the_old_file(self):
         d = self.tmp()
