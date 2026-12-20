@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, overload
 
 from ._client import Page, _seg
+from ._upload import Upload
 from .errors import (
     FileChangedError,
     FileEncodingError,
@@ -36,7 +37,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from .sandbox import Sandbox
 
 # One PUT. The API accepts 32 MiB; a smaller part fits a slow link inside the
-# client's timeout and costs less to repeat.
+# client's timeout and costs less to repeat. Larger files: see _upload.
 _WRITE_PART = 8 << 20
 
 # How often a read starts over when the file changes underneath it.
@@ -176,25 +177,40 @@ class Files:
         self, path: str, view: memoryview, if_absent: bool, if_sha256: "str | None", mode: "str | None"
     ) -> FileInfo:
         upload_id = str(uuid.uuid4())
-        offset = 0
-        while True:
-            part = bytes(view[offset : offset + _WRITE_PART])
-            final = offset + len(part) == len(view)
+        pos = 0
+
+        def read(n: int) -> bytes:
+            nonlocal pos
+            part = bytes(view[pos : pos + n])
+            pos += n
+            return part
+
+        up = Upload(
+            self._sb._client, self._putter(path, upload_id, if_absent, if_sha256, mode), read, 0, len(view), _WRITE_PART
+        )
+        return self._written(path, up.run(), up)
+
+    def _putter(
+        self, path: str, upload_id: str, if_absent: bool, if_sha256: "str | None", mode: "str | None"
+    ) -> "Callable[..., dict]":
+        def put(offset: int, data: bytes, final: bool, **options: Any) -> dict:
             # Safe to retry: the same bytes at the same offset of the same
             # upload_id are never written twice.
-            out = self._sb._client.request(
+            return self._sb._client.request(
                 "PUT",
                 self._url("/content", {
                     "path": path, "upload_id": upload_id, "offset": offset, "final": final,
                     "if_absent": if_absent, "if_sha256": if_sha256, "mode": mode,
                 }),
-                _raw=part,
+                _raw=data, **options,
             )
-            offset += len(part)
-            if final:
-                break
+
+        return put
+
+    @staticmethod
+    def _written(path: str, out: dict, up: Upload) -> FileInfo:
         info = FileInfo._of(out.get("file"))
-        if info.sha256 != hashlib.sha256(view).hexdigest():
+        if info.sha256 != up.digest.hexdigest():
             raise FileIntegrityError(f"{path}: the file written does not have the hash of the data sent")
         return info
 
@@ -275,6 +291,9 @@ class Files:
     ) -> FileInfo:
         """Upload a local file of any size (up to 5 GiB) without loading it.
 
+        Its parts go over up to 8 connections at once when the sandbox's agent
+        takes them that way (up to 32 MiB in memory), and one by one otherwise.
+
         ``on_progress(sent, total)`` is called after each part. When the transfer
         stops — the network, or ``cancel`` being set — it raises
         :class:`~sistemo.errors.TransferError`; pass that back as ``resume=`` to
@@ -305,41 +324,31 @@ class Files:
                     raise InvalidArgumentError("the local file changed while it was being read")
                 digest.update(block)
                 left -= len(block)
-            while True:
-                if cancel is not None and cancel.is_set():
-                    raise TransferCancelled(f"upload of {path} cancelled at {offset} of {total} bytes", upload_id, offset)
-                part = f.read(min(_WRITE_PART, total - offset))
-                if len(part) != min(_WRITE_PART, total - offset):
+
+            def read(n: int) -> bytes:
+                part = f.read(n)
+                if len(part) != n:
                     raise InvalidArgumentError("the local file changed while it was being read")
-                final = offset + len(part) == total
-                try:
-                    out = self._sb._client.request(
-                        "PUT",
-                        self._url("/content", {
-                            "path": path, "upload_id": upload_id, "offset": offset, "final": final,
-                            "if_absent": if_absent, "if_sha256": if_sha256, "mode": mode,
-                        }),
-                        _raw=part,
-                    )
-                except InvalidArgumentError:
+                return part
+
+            up = Upload(
+                self._sb._client, self._putter(path, upload_id, if_absent, if_sha256, mode), read, offset, total,
+                _WRITE_PART, digest, on_progress, cancel, path, upload_id,
+            )
+            try:
+                out = up.run()
+            except (InvalidArgumentError, TransferCancelled):
+                raise
+            except SistemoError as e:
+                # A 4xx other than a rate limit is an answer; anything else
+                # left the upload where it was, and it can go on.
+                status = getattr(e, "status", 0)
+                if 400 <= status < 500 and status != 429:
                     raise
-                except SistemoError as e:
-                    # A 4xx other than a rate limit is an answer; anything else
-                    # left the upload where it was, and it can go on.
-                    status = getattr(e, "status", 0)
-                    if 400 <= status < 500 and status != 429:
-                        raise
-                    raise TransferError(f"upload of {path} stopped at {offset} of {total} bytes: {e}", upload_id, offset) from e
-                digest.update(part)
-                offset += len(part)
-                if on_progress is not None:
-                    on_progress(offset, total)
-                if final:
-                    break
-        info = FileInfo._of(out.get("file"))
-        if info.sha256 != digest.hexdigest():
-            raise FileIntegrityError(f"{path}: the file written does not have the hash of the data sent")
-        return info
+                raise TransferError(
+                    f"upload of {path} stopped at {up.acked} of {total} bytes: {e}", upload_id, up.acked
+                ) from e
+        return self._written(path, out, up)
 
     def download(
         self,

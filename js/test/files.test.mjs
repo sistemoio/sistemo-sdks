@@ -15,6 +15,29 @@ let st;
 const reset = () => {
   st = { files: new Map(), parts: new Map(), puts: [], deletes: 0, fail: [], changing: false, corrupt: false, headers: true, version: 0, gone: false, batches: [], dirs: new Set(), missing: undefined, room: 4 << 20 };
 };
+/** A sandbox that takes parts in any order, as the guest agent does. */
+const parallel = (over = {}) => ({ atOnce: 99, delay: 20, running: 0, most: 0, limited: 0, uploads: new Map(), slow: {}, refuse: {}, drop: {}, ...over });
+async function putAnyOrder(p, q, body, req, send, err) {
+  const off = Number(q.offset);
+  p.most = Math.max(p.most, ++p.running);
+  try {
+    if (p.running > p.atOnce) { p.limited++; return send(429, { code: "rate_limited" }, { "Retry-After": "0" }); }
+    await new Promise((r) => setTimeout(r, p.slow[off] ?? p.delay));
+    if (p.refuse[off]) return err(...p.refuse[off]);
+    if (p.drop[off]) { p.drop[off]--; return req.socket.destroy(); }
+    const ranges = p.uploads.get(q.upload_id) ?? new Map();
+    p.uploads.set(q.upload_id, ranges);
+    if (body.length) ranges.set(off, body);
+    const bufs = [];
+    let end = 0;
+    for (let b; (b = ranges.get(end)); end += b.length) bufs.push(b);
+    if (q.final) {
+      if (end !== off + body.length || bufs.length !== ranges.size) return err(409, "upload_conflict");
+      st.files.set(q.path, Buffer.concat(bufs));
+    }
+    return send(200, { upload_id: q.upload_id, next_offset: off + body.length, parallel: !q.final, file: q.final ? info(q.path, true) : null });
+  } finally { p.running--; }
+}
 const info = (p, withSha) => ({
   path: p, name: p.split("/").pop(), type: "file", size: st.files.get(p).length, mode: "0644",
   owner: "root", group: "root", mtime: "2026-12-02T00:00:00Z", ...(withSha ? { sha256: sha(st.files.get(p)) } : {}),
@@ -37,6 +60,7 @@ const server = createServer(async (req, res) => {
   if (req.method === "PUT" && st.missing && q.path.startsWith(st.missing)) return err(404, "file_not_found");
   if (req.method === "PUT") {
     st.puts.push({ ...q, n: body.length, type: req.headers["content-type"] });
+    if (st.parallel) return putAnyOrder(st.parallel, q, body, req, send, err);
     const data = Buffer.concat([(st.parts.get(q.upload_id) ?? Buffer.alloc(0)).subarray(0, Number(q.offset)), body]);
     st.parts.set(q.upload_id, data);
     if (q.if_absent && st.files.has(q.path)) return err(412, "precondition_failed");
@@ -242,6 +266,116 @@ describe("files", () => {
     st.fail = [[409, "machine_disk_full"]];
     await assert.rejects(f.upload(src, "/b"), sdk.DiskFullError); // an answer, not an interruption
   }));
+
+  describe("parts at once", () => {
+    const kept = { ...sdk.fileTransfer };
+    beforeEach(() => Object.assign(sdk.fileTransfer, { parallelFrom: 300, minPart: 100, maxPart: 100, backOffMs: 50 }));
+    after(() => Object.assign(sdk.fileTransfer, kept));
+    const src = (n) => { const p = join(tmp(), "src"), data = randomBytes(n); writeFileSync(p, data); return [p, data]; };
+    const noHelpersLeft = async () => {
+      for (let i = 0; sdk.fileTransfer.extraConnections !== 7; i++) {
+        assert.ok(i < 500, "a helper never ended");
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    it("sends them at once when the sandbox takes them", async () => {
+      const p = (st.parallel = parallel());
+      const [file, data] = src(3050);
+      const seen = [];
+      assert.equal((await f.upload(file, "/a", { onProgress: (s) => seen.push(s) })).sha256, sha(data));
+      assert.ok(st.files.get("/a").equals(data));
+      assert.ok(p.most > 4 && p.most <= 8, `${p.most} at once`);
+      assert.deepEqual(seen, [...new Set(seen)].sort((a, b) => a - b));
+      assert.equal(seen.at(-1), 3050);
+      assert.deepEqual([st.puts[0].offset, st.puts[0].n, st.puts[0].final], ["0", 0, undefined]);
+      assert.deepEqual(st.puts.filter((x) => x.final).map((x) => x.n), [0]);
+      assert.ok(st.puts.at(-1).final);
+      await noHelpersLeft();
+      await f.write("/b", data);
+      assert.ok(st.files.get("/b").equals(data));
+      await noHelpersLeft();
+    });
+
+    it("sends them in order to a sandbox that needs that", () => smallParts(async () => {
+      const [file, data] = src(450);
+      await f.upload(file, "/a");
+      assert.ok(st.files.get("/a").equals(data));
+      assert.deepEqual(st.puts.map((x) => [x.offset, x.n]), [["0", 0], ["0", 100], ["100", 100], ["200", 100], ["300", 100], ["400", 50]]);
+    }));
+
+    it("slows down, and does not fail, when there are too many", async () => {
+      const p = (st.parallel = parallel({ atOnce: 2 }));
+      const [file, data] = src(3000);
+      await f.upload(file, "/a");
+      assert.ok(st.files.get("/a").equals(data));
+      assert.ok(p.limited > 0);
+      await noHelpersLeft();
+    });
+
+    it("shares the extra connections between uploads", async () => {
+      const p = (st.parallel = parallel());
+      const data = randomBytes(1200);
+      await Promise.all([0, 1, 2, 3, 4, 5].map((i) => f.write(`/${i}`, data)));
+      for (let i = 0; i < 6; i++) assert.ok(st.files.get(`/${i}`).equals(data));
+      assert.ok(p.most <= 13, `${p.most} at once`);
+      await noHelpersLeft();
+    });
+
+    it("survives a connection that fails", async () => {
+      const p = (st.parallel = parallel({ drop: { 100: 3, 400: 3 } })); // the helpers' first parts, past their retries
+      const [file, data] = src(3000);
+      await f.upload(file, "/a");
+      assert.ok(st.files.get("/a").equals(data));
+      assert.deepEqual(p.drop, { 100: 0, 400: 0 });
+      await noHelpersLeft();
+    });
+
+    it("stops and resumes", async () => {
+      const p = (st.parallel = parallel({ refuse: { 900: [503, "unavailable"] }, slow: { 800: 200, 900: 400 } }));
+      const [file, data] = src(3000);
+      const stopped = await f.upload(file, "/a").catch((e) => e);
+      assert.ok(stopped instanceof sdk.TransferError, String(stopped));
+      // Never past a missing part, whatever arrived after it.
+      assert.ok(stopped.offset > 0 && stopped.offset <= 900, String(stopped.offset));
+      assert.equal(st.files.has("/a"), false);
+      await noHelpersLeft();
+      p.refuse = {};
+      st.puts.length = 0;
+      assert.equal((await f.upload(file, "/a", { resume: stopped })).sha256, sha(data));
+      assert.equal(Math.min(...st.puts.map((x) => Number(x.offset))), stopped.offset);
+      await noHelpersLeft();
+    });
+
+    it("ends every connection on a refusal, a cancel and a changed source", async () => {
+      st.parallel = parallel({ refuse: { 900: [409, "machine_disk_full"] } });
+      const [file] = src(20000);
+      await assert.rejects(f.upload(file, "/a"), sdk.DiskFullError);
+      await noHelpersLeft();
+      assert.ok(st.puts.length < 60, `${st.puts.length} requests`);
+      st.parallel = parallel();
+      const ac = new AbortController();
+      const e = await f.upload(file, "/a", { signal: ac.signal, onProgress: (s) => { if (s >= 1000) ac.abort(); } }).catch((x) => x);
+      assert.ok(e instanceof sdk.TransferCancelled && e.offset > 0, String(e));
+      await noHelpersLeft();
+      st.parallel = parallel();
+      await assert.rejects(f.upload(file, "/b", { onProgress: () => writeFileSync(file, "short") }), sdk.InvalidArgumentError);
+      assert.equal(st.files.has("/b"), false);
+      await noHelpersLeft();
+    });
+
+    it("keeps parts small on a slow connection", async () => {
+      Object.assign(sdk.fileTransfer, { maxPart: 800, partMs: 100 });
+      st.parallel = parallel({ delay: 100 });
+      await f.upload(src(3000)[0], "/slow");
+      assert.ok(Math.max(...st.puts.map((x) => x.n)) <= 110);
+      st.parallel = parallel({ delay: 0 });
+      st.puts.length = 0;
+      await f.upload(src(9000)[0], "/fast");
+      assert.ok(Math.max(...st.puts.map((x) => x.n)) > 110);
+      sdk.fileTransfer.partMs = kept.partMs;
+    });
+  });
 
   it("leaves the old local file when a download fails", async () => {
     const d = tmp();
