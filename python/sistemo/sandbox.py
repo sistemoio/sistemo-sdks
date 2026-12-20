@@ -203,8 +203,8 @@ class Sandbox:
             # is answered 201 with that same failed machine. It never runs anything.
             raise APIError(
                 502,
-                f"machine {mid} could not be created, and is left in the error state — "
-                "delete it and create a new one",
+                f"machine {mid} could not be created and is in the error state. Nothing runs on it: "
+                "create a new one, and quote this id if you contact support",
                 code=str(machine.get("error_code") or "create_failed"),
                 body=machine,
             )

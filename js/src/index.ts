@@ -2864,7 +2864,7 @@ export class Sandbox {
       const body = machine as Record<string, unknown>;
       throw new APIError(
         502,
-        `machine ${machine.id} could not be created, and is left in the error state — delete it and create a new one`,
+        `machine ${machine.id} could not be created and is in the error state. Nothing runs on it: create a new one, and quote this id if you contact support`,
         String(body.error_code || "create_failed"),
         body,
       );

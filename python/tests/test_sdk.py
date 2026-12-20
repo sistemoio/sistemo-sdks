@@ -693,7 +693,7 @@ class SDKTest(unittest.TestCase):
         with self.assertRaises(APIError) as cm:
             Sandbox(api_key="k", base_url=self.base)
         self.assertEqual((cm.exception.status, cm.exception.code), (502, "create_failed"))
-        self.assertEqual(cm.exception.body["id"], "dead-1")  # what the caller needs to delete it
+        self.assertEqual(cm.exception.body["id"], "dead-1")  # what support needs
         self.assertIn("dead-1", str(cm.exception))
 
     def test_create_missing_id_raises(self) -> None:
