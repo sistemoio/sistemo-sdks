@@ -458,6 +458,10 @@ After a failed action every later block answers "Not executed".
 
 ## Changelog
 
+### 0.6.1
+
+- A preview link has `purpose`: `"desktop_view"` or `"desktop_control"` for a desktop link, else `null`.
+
 ### 0.6.0
 
 - `sb.desktop` `watch()`, `allowControl()` and `endControl()`: private links for a person to see a desktop, or to use its mouse and keyboard for a while. `status().control` says whether someone has control. New error: `DesktopTakenOverError` (a `RateLimitError`).

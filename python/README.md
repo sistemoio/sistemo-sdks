@@ -451,6 +451,11 @@ After a failed action every later block answers "Not executed".
 
 ## Changelog
 
+### 0.6.1
+
+- A preview link has `purpose`: `"desktop_view"` or `"desktop_control"` for a desktop link, else `None`.
+- `Sandbox(...)` and `Sandbox.connect(...)` take `rate_limit_wait`: how many seconds a call waits out a `429`, a person's control of the desktop included. Before, it could only be set on a `Client`.
+
 ### 0.6.0
 
 - `sb.desktop` `watch()`, `allow_control()` and `end_control()`: private links for a person to see a desktop, or to use its mouse and keyboard for a while. `status().control` says whether someone has control. New error: `DesktopTakenOverError` (a `RateLimitError`).

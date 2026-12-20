@@ -101,6 +101,7 @@ class PreviewTest(unittest.TestCase):
 
     def test_create_sends_port_lifetime_and_public(self):
         p = self.sb.preview(3000, expires_in=600)
+        self.assertIsNone(p.purpose)  # only a desktop link has one
         method, path, body = ST.calls[-1]
         self.assertEqual((method, path), ("POST", "/v1/machines/m1/previews"))
         self.assertEqual(body, {"port": 3000, "expires_in": 600, "public": False})

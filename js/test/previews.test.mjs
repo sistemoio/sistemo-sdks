@@ -58,6 +58,7 @@ describe("previews", () => {
     assert.deepEqual([method, url], ["POST", "/v1/machines/m1/previews"]);
     assert.deepEqual(body, { port: 3000, expires_in: 600, public: false });
     assert.equal(p.token, TOKEN);
+    assert.equal(p.purpose, null); // only a desktop link has one
     assert.ok(p.url.endsWith("#sp=" + TOKEN));
     assert.equal(p.host, "3000-abcdefghijklmnop.sistemo.run");
   });

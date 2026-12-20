@@ -52,6 +52,8 @@ class Preview:
     warning: Optional[str] = None
     # Visitor addresses allowed, as networks; empty = any address.
     allow_cidrs: tuple = ()
+    # "desktop_view" or "desktop_control" for a desktop link, else None.
+    purpose: Optional[str] = None
 
     @classmethod
     def _from(cls, d: dict) -> "Preview":
@@ -71,6 +73,7 @@ class Preview:
             token=d.get("token"),
             warning=d.get("warning"),
             allow_cidrs=tuple(str(c) for c in (d.get("allow_cidrs") or ())),
+            purpose=d.get("purpose"),
         )
 
     def __repr__(self) -> str:

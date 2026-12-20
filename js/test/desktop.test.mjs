@@ -38,7 +38,7 @@ const server = http.createServer((req, res) => {
       if (st.status) return send(st.status[0], st.status[1]);
       if (req.url.endsWith("/links")) {
         const port = body.mode === "view" ? 6080 : 6081;
-        return send(201, { id: "abcdefghijklmnop", port, host: `${port}-abcdefghijklmnop.sistemo.run`, state: "active", url: `https://${port}-abcdefghijklmnop.sistemo.run/#sp=tok`, token: "tok" });
+        return send(201, { id: "abcdefghijklmnop", port, host: `${port}-abcdefghijklmnop.sistemo.run`, state: "active", purpose: `desktop_${body.mode}`, url: `https://${port}-abcdefghijklmnop.sistemo.run/#sp=tok`, token: "tok" });
       }
       if (req.url.endsWith("/control")) return send(204);
       const acts = body.actions ?? [];
@@ -370,6 +370,7 @@ export const c: DesktopAction = { type: "mouse_up", y: 1 };
   it("links for a person", async () => {
     const view = await sb.desktop.watch();
     assert.deepEqual(desktopCalls().at(-1), ["POST", "/v1/machines/m1/desktop/links", { mode: "view", expires_in: 3600 }]);
+    assert.equal(view.purpose, "desktop_view");
     assert.deepEqual([view.port, view.url], [6080, "https://6080-abcdefghijklmnop.sistemo.run/#sp=tok"]);
     assert.ok(!JSON.stringify(view).includes("tok"));
     assert.equal((await sb.desktop.allowControl(600)).port, 6081);

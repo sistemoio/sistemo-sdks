@@ -18,7 +18,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the API refuses generic library UAs with a 403.
 // Browsers ignore attempts to set User-Agent and send their own, so this is a
 // no-op there.
-const USER_AGENT = "@sistemo/sdk/0.6.0";
+const USER_AGENT = "@sistemo/sdk/0.6.1";
 
 /**
  * How long a read that answers JSON waits for its answer to START before it is
@@ -1769,6 +1769,8 @@ export interface Preview {
   bytes: number;
   /** Visitor addresses allowed, as networks. Empty: any address. */
   allowCidrs: string[];
+  /** `"desktop_view"` or `"desktop_control"` for a desktop link, else null. */
+  purpose: string | null;
   url?: string;
   token?: string;
   warning?: string;
@@ -1804,6 +1806,7 @@ interface PreviewRecord {
   requests?: number;
   bytes?: number;
   allow_cidrs?: string[];
+  purpose?: string | null;
   url?: string;
   token?: string;
   warning?: string;
@@ -1815,6 +1818,7 @@ function toPreview(r: PreviewRecord): Preview {
     expiresAt: r.expires_at, createdAt: r.created_at, revokedAt: r.revoked_at ?? null,
     revokedReason: r.revoked_reason ?? null, requests: r.requests ?? 0, bytes: r.bytes ?? 0,
     allowCidrs: [...(r.allow_cidrs ?? [])],
+    purpose: r.purpose ?? null,
   };
   if (r.warning) p.warning = r.warning;
   // ⚠ Non-enumerable: console.log and JSON.stringify of a link must not print the

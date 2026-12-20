@@ -85,6 +85,13 @@ def _from_the_edge(e: APIError) -> bool:
         and not isinstance(e, ExecStartUnconfirmed)
     )
 
+
+def _client_for(api_key: str | None, base_url: str | None, rate_limit_wait: float | None) -> Client:
+    if rate_limit_wait is None:
+        return Client(api_key=api_key, base_url=base_url)
+    return Client(api_key=api_key, base_url=base_url, rate_limit_wait=rate_limit_wait)
+
+
 class Sandbox:
     """An isolated microVM you can run code in.
 
@@ -104,6 +111,7 @@ class Sandbox:
         client: Client | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
+        rate_limit_wait: float | None = None,
         name: str = "",
         vcpus: int = 1,
         memory_mb: int | None = None,
@@ -127,6 +135,10 @@ class Sandbox:
         ``snapshot_id`` creates the machine from a snapshot's disk (a clone; the
         snapshot stays). It cannot be combined with ``root_volume_id``.
 
+        ``rate_limit_wait`` is how many seconds a call waits out a 429 (120 by
+        default), a person's control of the desktop included. For a ``client`` you
+        made yourself, set it there.
+
         ``secrets`` binds secrets by name; each becomes an environment variable
         of that name in this machine's commands. A **box** secret's variable
         holds the value, so code on the machine can read it. A **proxy** secret's
@@ -143,7 +155,7 @@ class Sandbox:
             # free; on 1 GB, 165 MB). Every other image keeps 1 GB, which the free
             # plan's per-machine maximum also allows.
             memory_mb = 2048 if stack == "desktop" else 1024
-        self._client = client or Client(api_key=api_key, base_url=base_url)
+        self._client = client or _client_for(api_key, base_url, rate_limit_wait)
         body: dict = {
             "name": name,
             "vcpus": vcpus,
@@ -206,6 +218,7 @@ class Sandbox:
         client: Client | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
+        rate_limit_wait: float | None = None,
     ) -> "Sandbox":
         """Re-attach to an existing machine — after a crash, or from a stored id.
 
@@ -216,7 +229,7 @@ class Sandbox:
         """
         if not machine_id:
             raise InvalidArgumentError("machine id is required")
-        c = client or Client(api_key=api_key, base_url=base_url)
+        c = client or _client_for(api_key, base_url, rate_limit_wait)
         rec = c.request("GET", f"/v1/machines/{_seg(machine_id)}")
         mid = rec.get("id") if isinstance(rec, dict) else None
         if not mid:
