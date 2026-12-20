@@ -451,6 +451,10 @@ After a failed action every later block answers "Not executed".
 
 ## Changelog
 
+### 0.7.1
+
+- `Sandbox(...)` raises when the machine could not be created. When a retry found the failed machine of the first try, it returned that one, and every call on it then failed with `machine_not_running`. The error has the machine's id in `body["id"]`: delete it, it still counts as a failed machine.
+
 ### 0.7.0
 
 - Files over 4 MiB are sent over up to 8 connections at once, so a program far from the API uploads several times faster. `write`, `upload` and `upload_dir` do it, and nothing in your code changes. It needs a sandbox created, or stopped and started, after this release's agent update; an older one gets its parts one by one, as before. Up to 32 MiB of the file is in memory meanwhile.

@@ -18,7 +18,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the API refuses generic library UAs with a 403.
 // Browsers ignore attempts to set User-Agent and send their own, so this is a
 // no-op there.
-const USER_AGENT = "@sistemo/sdk/0.7.0";
+const USER_AGENT = "@sistemo/sdk/0.7.1";
 
 /**
  * How long a read that answers JSON waits for its answer to START before it is
@@ -2856,6 +2856,17 @@ export class Sandbox {
         502,
         "create machine response missing id — refusing to continue",
         "invalid_create_response",
+      );
+    }
+    if (machine.state === "error") {
+      // ⚠ A create that failed half way keeps its idempotency key, so the retry is
+      // answered 201 with that same failed machine. It never runs anything.
+      const body = machine as Record<string, unknown>;
+      throw new APIError(
+        502,
+        `machine ${machine.id} could not be created, and is left in the error state — delete it and create a new one`,
+        String(body.error_code || "create_failed"),
+        body,
       );
     }
     // The option wins. The create response does not carry root_volume_id.

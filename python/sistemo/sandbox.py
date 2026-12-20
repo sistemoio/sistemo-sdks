@@ -198,6 +198,16 @@ class Sandbox:
                 "create machine response missing id — refusing to continue",
                 code="invalid_create_response",
             )
+        if machine.get("state") == "error":
+            # ⚠ A create that failed half way keeps its idempotency key, so the retry
+            # is answered 201 with that same failed machine. It never runs anything.
+            raise APIError(
+                502,
+                f"machine {mid} could not be created, and is left in the error state — "
+                "delete it and create a new one",
+                code=str(machine.get("error_code") or "create_failed"),
+                body=machine,
+            )
         self.id: str = str(mid)
         self.state: str = str(machine.get("state", "") or "")
         self.root_volume_id: str = root_volume_id
