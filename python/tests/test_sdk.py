@@ -688,6 +688,14 @@ class SDKTest(unittest.TestCase):
         self.assertEqual(r.exit_code, 1)
         self.assertFalse(r.ok)
 
+    def test_create_answered_with_a_failed_machine_raises(self) -> None:
+        _MockAPI.fail_next = {"status": 201, "body": {"id": "dead-1", "state": "error", "error_code": "create_failed"}}
+        with self.assertRaises(APIError) as cm:
+            Sandbox(api_key="k", base_url=self.base)
+        self.assertEqual((cm.exception.status, cm.exception.code), (502, "create_failed"))
+        self.assertEqual(cm.exception.body["id"], "dead-1")  # what support needs
+        self.assertIn("dead-1", str(cm.exception))
+
     def test_create_missing_id_raises(self) -> None:
         _MockAPI.fail_next = {"status": 201, "body": {"state": "running"}}
         with self.assertRaises(APIError) as cm:

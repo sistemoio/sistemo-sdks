@@ -849,6 +849,15 @@ describe("Sandbox", () => {
     await sb.close();
   });
 
+  it("a create answered with a failed machine throws", async () => {
+    const { APIError } = await import("../dist/index.js");
+    state.failNext = { status: 201, body: { id: "dead-1", state: "error", error_code: "create_failed" } };
+    await assert.rejects(
+      () => Sandbox.create({ apiKey: "k", baseUrl }),
+      (e) => e instanceof APIError && e.status === 502 && e.code === "create_failed" && e.body.id === "dead-1" && /dead-1/.test(e.message),
+    );
+  });
+
   it("missing create id raises clean APIError", async () => {
     const { APIError } = await import("../dist/index.js");
     state.failNext = { status: 201, body: { state: "running" } };
