@@ -18,7 +18,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the API refuses generic library UAs with a 403.
 // Browsers ignore attempts to set User-Agent and send their own, so this is a
 // no-op there.
-const USER_AGENT = "@sistemo/sdk/0.7.1";
+const USER_AGENT = "@sistemo/sdk/0.8.0";
 
 /**
  * How long a read that answers JSON waits for its answer to START before it is
@@ -420,11 +420,20 @@ function monotonicMs(): number {
 }
 
 /** Append `limit` / `cursor` when set. The API names the query `cursor`. */
-function withQuery(path: string, opts?: { cursor?: string; limit?: number }): string {
+function withQuery(path: string, opts?: { cursor?: string; limit?: number } & MachineFilter): string {
   if (!opts) return path;
   const q = new URLSearchParams();
   if (opts.cursor) q.set("cursor", opts.cursor);
   if (opts.limit != null) q.set("limit", String(opts.limit));
+  if (opts.state) q.set("state", opts.state);
+  for (const [k, v] of Object.entries(opts.metadata ?? {})) {
+    // ⚠ The API compares text only, so a number would match nothing: refused here,
+    // or an empty list would read as "no such machine".
+    if (typeof v !== "string") {
+      throw new InvalidArgumentError(`a metadata filter compares text: pass ${k} as a string (got ${JSON.stringify(v)})`);
+    }
+    q.set(`metadata[${k}]`, v);
+  }
   const s = q.toString();
   return s ? `${path}?${s}` : path;
 }
@@ -437,6 +446,21 @@ export interface RunOptions {
   timeout?: number;
   env?: Record<string, string>;
   cwd?: string;
+}
+
+/** Live output for {@link Sandbox.run}: called with each new piece of text while the command runs. */
+export interface OutputCallbacks {
+  /** May be async: the next piece waits for it. If it throws, the command is cancelled and `run` rejects with that error. */
+  onStdout?: (text: string) => unknown;
+  onStderr?: (text: string) => unknown;
+}
+
+/** Which machines to list. */
+export interface MachineFilter {
+  /** Only machines in this state, like `"running"`. */
+  state?: string;
+  /** Only machines created with all of these values, compared as text (up to 10). */
+  metadata?: Record<string, string>;
 }
 
 /**
@@ -790,9 +814,10 @@ export class Client {
   }
 
   /**
-   * List the account's machines. Same paging contract as {@link listVolumes}.
+   * List the account's machines, all or those that match `state` and `metadata`.
+   * Same paging contract as {@link listVolumes}.
    */
-  async listMachines(opts?: { cursor?: string; limit?: number }): Promise<{
+  async listMachines(opts?: { cursor?: string; limit?: number } & MachineFilter): Promise<{
     machines: Machine[];
     nextCursor: string | null;
   }> {
@@ -803,9 +828,22 @@ export class Client {
     return { machines: out.machines ?? [], nextCursor: out.next_cursor ?? null };
   }
 
+  /**
+   * One machine (`GET /v1/machines/{id}`), as {@link listMachines} returns it.
+   * To work with it, use `Sandbox.connect(id)` instead.
+   */
+  getMachine(machineId: string): Promise<Machine> {
+    return this.request("GET", `/v1/machines/${seg(machineId)}`);
+  }
+
+  /** One snapshot (`GET /v1/snapshots/{id}`), as {@link listSnapshots} returns it. */
+  getSnapshot(snapshotId: string): Promise<Snapshot> {
+    return this.request("GET", `/v1/snapshots/${seg(snapshotId)}`);
+  }
+
   /** Yield every machine, following `nextCursor` until the last page. */
-  async *iterMachines(opts?: { limit?: number }): AsyncGenerator<Machine> {
-    yield* this.iterPages((cursor) => this.listMachines({ cursor, limit: opts?.limit }), (p) => p.machines);
+  async *iterMachines(opts?: { limit?: number } & MachineFilter): AsyncGenerator<Machine> {
+    yield* this.iterPages((cursor) => this.listMachines({ ...opts, cursor }), (p) => p.machines);
   }
 
   private async *iterPages<T, P extends { nextCursor: string | null }>(
@@ -1037,6 +1075,14 @@ export interface SandboxOptions extends ClientOptions {
    * clients trust the machine's own CA.
    */
   secrets?: string[];
+  /**
+   * Existing data volumes (their ids, up to 4) to attach before the first boot:
+   * the first is `/dev/vdb`, the next `/dev/vdc`. The machine is placed where they
+   * are, so they must be detached and on one host (a 409 otherwise). They are
+   * already formatted: `mkdir -p /data && mount /dev/vdb /data`. They stay when the
+   * sandbox is closed; end writes with `sync`.
+   */
+  volumes?: string[];
 }
 
 /** One row of a locked machine's egress log. */
@@ -2788,7 +2834,7 @@ export class Sandbox {
    * The root volume this sandbox was created from, or the one a later read
    * reported. Empty when neither is known.
    *
-   * ⚠ Create's response does not include `root_volume_id`. The value kept
+   * ⚠ An API from before 2026-12-19 does not send `root_volume_id`. The value kept
    * here is the option passed to {@link create}, until a response names one.
    */
   rootVolumeId: string;
@@ -2844,6 +2890,11 @@ export class Sandbox {
     if (opts.network !== undefined) body.network = opts.network;
     if (opts.allow !== undefined) body.allow = [...opts.allow];
     if (opts.secrets && opts.secrets.length) body.secrets = [...opts.secrets];
+    if (typeof opts.volumes === "string") {
+      // A bare string would be spread into single characters.
+      throw new TypeError("volumes must be an array of volume ids, e.g. [vol.id]");
+    }
+    if (opts.volumes && opts.volumes.length) body.volumes = [...opts.volumes];
     const key = opts.idempotencyKey ?? newIdempotencyKey();
     const machine = await client.request<MachineRecord>(
       "POST",
@@ -2869,7 +2920,7 @@ export class Sandbox {
         body,
       );
     }
-    // The option wins. The create response does not carry root_volume_id.
+    // An API from before 2026-12-19 does not send root_volume_id: keep the option's.
     const rootVolumeId = opts.rootVolumeId || machine.root_volume_id || "";
     const sb = new Sandbox(client, machine.id, machine.state ?? "", rootVolumeId);
     sb.applyMachine(machine);
@@ -2966,14 +3017,15 @@ export class Sandbox {
 
   async run(
     script: string,
-    timeoutSec: number | RunOptions = 120,
-    opts: { env?: Record<string, string>; cwd?: string } = {},
+    timeoutSec: number | (RunOptions & OutputCallbacks) = 120,
+    opts: { env?: Record<string, string>; cwd?: string } & OutputCallbacks = {},
   ): Promise<ExecResult> {
     [timeoutSec, opts] = runArgs(timeoutSec, opts);
+    const { onStdout, onStderr, ...start } = opts;
     const execId = newIdempotencyKey();
     let job: Job;
     try {
-      job = await this.startWith(script, timeoutSec, { execId, ...opts }, true);
+      job = await this.startWith(script, timeoutSec, { execId, ...start }, true);
     } catch (e) {
       if (e instanceof ExecStartUnconfirmed) {
         try {
@@ -2985,6 +3037,7 @@ export class Sandbox {
         throw e;
       }
     }
+    const followed = await job.follow({ stdout: onStdout, stderr: onStderr });
     await job.wait();
     const dec = new TextDecoder("utf-8");
     // ⚠ -1 is a placeholder for "unknown", not a real status. `lost` is what
@@ -2992,8 +3045,8 @@ export class Sandbox {
     // real command can exit with. Read output BEFORE snapshotting `lost`:
     // output() may still mark the job lost, and capturing first made JS report
     // ok with empty stdout while Python reported lost.
-    const stdout = dec.decode(await job.output("stdout"));
-    const stderr = dec.decode(await job.output("stderr"));
+    const stdout = followed.stdout ?? dec.decode(await job.output("stdout"));
+    const stderr = followed.stderr ?? dec.decode(await job.output("stderr"));
     const exitCode = job.exitCode ?? -1;
     const lost = job.lost;
     return {
@@ -3363,9 +3416,27 @@ export class Sandbox {
     }
   }
 
-  /** Snapshot this machine's root volume (`POST /v1/machines/{id}/snapshots`). */
-  createSnapshot(name: string): Promise<Snapshot> {
-    return this.client.request("POST", `/v1/machines/${seg(this.id)}/snapshots`, { name });
+  /**
+   * Snapshot this machine's root volume (`POST /v1/machines/{id}/snapshots`).
+   *
+   * The answer can come while the snapshot is still `creating`. With
+   * `{ wait: true }` this resolves once it is `ready` to restore or to create a
+   * machine from. It rejects with {@link SistemoError} when the snapshot failed,
+   * or is not ready after `timeoutMs` (60 000); the message names the snapshot,
+   * which still exists.
+   */
+  async createSnapshot(name: string, opts: { wait?: boolean; timeoutMs?: number } = {}): Promise<Snapshot> {
+    let snap = await this.client.request<Snapshot>("POST", `/v1/machines/${seg(this.id)}/snapshots`, { name });
+    const timeoutMs = opts.timeoutMs ?? 60_000;
+    const deadline = monotonicMs() + timeoutMs;
+    while (opts.wait && snap.state !== "ready") {
+      if (snap.state !== "creating") throw new SistemoError(`snapshot ${snap.id} is ${snap.state}, not ready`);
+      const remaining = deadline - monotonicMs();
+      if (remaining <= 0) throw new SistemoError(`snapshot ${snap.id} is still being created after ${timeoutMs}ms`);
+      await sleep(Math.min(250, remaining));
+      snap = await this.client.getSnapshot(snap.id);
+    }
+    return snap;
   }
 
   /** List this machine's snapshots. Same paging contract as {@link Client.listSnapshots}. */
@@ -3398,6 +3469,14 @@ const TERMINAL = new Set(["succeeded", "failed", "cancelled", "expired", "lost"]
 /** Terminal states where we already know what the command did. An output
  * 404 after one of these is empty bytes, not a rewrite to `lost`. */
 const KNOWN_OUTCOME = new Set(["succeeded", "failed", "cancelled", "expired"]);
+
+/** One page of a job's output. */
+interface OutputPage {
+  next_offset?: number;
+  /** Base64. */
+  data?: string;
+  eof?: boolean;
+}
 
 interface JobRecord {
   exec_id?: string;
@@ -3595,6 +3674,64 @@ export class Job {
     }
   }
 
+  /** One page of output, or null when the machine no longer has the job. */
+  private async page(which: string, offset: number, limit = OUTPUT_PAGE): Promise<OutputPage | null> {
+    try {
+      return await this.client.request<OutputPage>(
+        "GET",
+        `/v1/machines/${seg(this.sandboxId)}/execs/${seg(this.id)}/output` +
+          `?stream=${which}&offset=${offset}&limit=${limit}`,
+      );
+    } catch (e) {
+      if (!jobUnaccountable(e)) throw e;
+      if (!KNOWN_OUTCOME.has(this.state)) this.markLost();
+      return null;
+    }
+  }
+
+  /**
+   * @internal Give each stream's output to its callback as it appears, until both
+   * end. Resolves to the whole text of the streams that had one. Both are read in
+   * turn, so a quiet one never holds back the other.
+   */
+  async follow(
+    callbacks: { stdout?: (text: string) => unknown; stderr?: (text: string) => unknown },
+  ): Promise<{ stdout?: string; stderr?: string }> {
+    const text: { stdout?: string; stderr?: string } = {};
+    const open = (["stdout", "stderr"] as const).flatMap((name) => {
+      const call = callbacks[name];
+      if (!call) return [];
+      text[name] = "";
+      return [{ name, call, offset: 0, decoder: new TextDecoder("utf-8"), ended: false }];
+    });
+    let delay = FIRST_RECHECK_MS;
+    while (open.some((s) => !s.ended)) {
+      let quiet = true;
+      for (const s of open) {
+        if (s.ended) continue;
+        const page = await this.page(s.name, s.offset);
+        const data = page?.data ? base64ToBytes(page.data) : new Uint8Array(0);
+        // ⚠ An empty page ends a stream only with eof (see streamBytes).
+        s.ended = !page || (data.length === 0 && page.eof === true);
+        s.offset = page?.next_offset ?? s.offset;
+        const piece = s.decoder.decode(data, { stream: !s.ended });
+        if (!piece) continue;
+        quiet = false;
+        text[s.name] += piece;
+        try {
+          await s.call(piece);
+        } catch (e) {
+          // Nobody has a handle on this command: do not leave it running.
+          await this.cancel().catch(() => {}); // the callback's own error is the one to see
+          throw e;
+        }
+      }
+      delay = quiet ? Math.min(delay * 2, 500) : FIRST_RECHECK_MS;
+      if (quiet && open.some((s) => !s.ended)) await sleep(delay);
+    }
+    return text;
+  }
+
   /**
    * Yield raw output bytes as they are produced, until the job ends.
    *
@@ -3610,24 +3747,8 @@ export class Job {
     const deadline = opts.timeoutMs === undefined ? undefined : monotonicMs() + opts.timeoutMs;
     let offset = 0;
     for (;;) {
-      let page: { next_offset?: number; data?: string; eof?: boolean };
-      try {
-        page = await this.client.request<{
-          next_offset?: number;
-          data?: string;
-          eof?: boolean;
-        }>(
-          "GET",
-          `/v1/machines/${seg(this.sandboxId)}/execs/${seg(this.id)}/output` +
-            `?stream=${which}&offset=${offset}&limit=${limit}`,
-        );
-      } catch (e) {
-        if (jobUnaccountable(e)) {
-          if (!KNOWN_OUTCOME.has(this.state)) this.markLost();
-          return;
-        }
-        throw e;
-      }
+      const page = await this.page(which, offset, limit);
+      if (!page) return;
       offset = page.next_offset ?? offset;
       const data = page.data ? base64ToBytes(page.data) : new Uint8Array(0);
       if (data.length > 0) {
@@ -3676,20 +3797,8 @@ export class Job {
     const parts: Uint8Array[] = [];
     let offset = 0;
     for (;;) {
-      let page: { next_offset?: number; data?: string };
-      try {
-        page = await this.client.request<{ next_offset?: number; data?: string }>(
-          "GET",
-          `/v1/machines/${seg(this.sandboxId)}/execs/${seg(this.id)}/output` +
-            `?stream=${which}&offset=${offset}&limit=${OUTPUT_PAGE}`,
-        );
-      } catch (e) {
-        if (jobUnaccountable(e)) {
-          if (!KNOWN_OUTCOME.has(this.state)) this.markLost();
-          break;
-        }
-        throw e;
-      }
+      const page = await this.page(which, offset);
+      if (!page) break;
       const data = page.data ? base64ToBytes(page.data) : new Uint8Array(0);
       if (data.length > 0) parts.push(data);
       const next = page.next_offset ?? offset;

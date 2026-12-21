@@ -115,7 +115,14 @@ Zero runtime dependencies (Python stdlib only). Apache-2.0.
 
 Lists are keyset-paginated. `list_volumes()` / `list_machines()` return a
 `Page` (a list with `next_cursor`; `None` means the last page). Index it like a
-list; walk every page with `iter_volumes()` / `iter_machines()`.
+list; walk every page with `iter_volumes()` / `iter_machines()`. Machines can be
+filtered by state and by the metadata they were created with, for example to
+close what an earlier run left behind:
+
+```python
+for m in Client().iter_machines(state="running", metadata={"job": "42"}):
+    Sandbox.connect(m["id"]).close()
+```
 
 ```python
 from sistemo import Client
@@ -148,7 +155,7 @@ sb.stop()
 sb.boot()
 sb.wait(30)
 
-snap = sb.create_snapshot("before")     # POST /v1/machines/{id}/snapshots
+snap = sb.create_snapshot("before", wait=True)  # POST /v1/machines/{id}/snapshots
 for s in sb.list_snapshots():            # Page, same next_cursor contract
     print(s["id"])
 sb.restore_snapshot(snap["id"])          # POST /v1/snapshots/{id}/restore
@@ -158,8 +165,8 @@ for image in Client().list_images():     # GET /v1/images
     print(image["name"])                 # pass as stack= when creating
 ```
 
-`root_volume_id` on the instance is the id you passed to `Sandbox(...)`,
-or the one a later response named. The create response does not include it.
+`root_volume_id` on the instance is the disk the machine boots from. Keep it
+before `close(preserve_storage=True)`: `Sandbox(root_volume_id=...)` boots it again.
 
 ## Long-running commands
 
@@ -171,6 +178,7 @@ and builds:
 ```python
 with Sandbox() as sb:
     r = sb.run("pip install numpy", timeout=180)
+    sb.run("make test", timeout=600, on_stdout=lambda t: print(t, end=""))  # output as it runs
 ```
 
 `sb.start()` returns the handle without waiting, when you want to stream,
@@ -450,6 +458,14 @@ The Claude adapter runs a turn's actions in as few calls as its screenshots allo
 After a failed action every later block answers "Not executed".
 
 ## Changelog
+
+### 0.8.0
+
+- `create_snapshot(name, wait=True)` returns once the snapshot is ready to restore or to create a machine from.
+- `sb.run(script, on_stdout=print)`, and `on_stderr`: output while the command runs.
+- `Sandbox(volumes=[vol["id"]])` attaches data volumes before the first boot.
+- `list_machines(state="running", metadata={"job": "42"})`, and the same on `iter_machines`.
+- `Client.get_machine(id)` and `Client.get_snapshot(id)`.
 
 ### 0.7.1
 
