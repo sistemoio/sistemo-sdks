@@ -104,7 +104,15 @@ Apache-2.0.
 
 Lists are keyset-paginated. `listVolumes()` / `listMachines()` return
 `{ volumes|machines, nextCursor }` (`null` means the last page). Walk every
-page with `iterVolumes()` / `iterMachines()`.
+page with `iterVolumes()` / `iterMachines()`. Machines can be filtered by state and
+by the metadata they were created with, for example to close what an earlier run
+left behind:
+
+```ts
+for await (const m of new Client().iterMachines({ state: "running", metadata: { job: "42" } })) {
+  await (await Sandbox.connect(m.id)).close();
+}
+```
 
 ```ts
 import { Client } from "@sistemo/sdk";
@@ -138,7 +146,7 @@ await sb.stop();
 await sb.boot();
 await sb.wait(30_000);
 
-const snap = await sb.createSnapshot("before");   // POST /v1/machines/{id}/snapshots
+const snap = await sb.createSnapshot("before", { wait: true });  // POST /v1/machines/{id}/snapshots
 const page = await sb.listSnapshots();             // { snapshots, nextCursor }
 await sb.restoreSnapshot(snap.id);                 // POST /v1/snapshots/{id}/restore
 await sb.deleteSnapshot(snap.id);                  // DELETE /v1/snapshots/{id}
@@ -148,9 +156,8 @@ for (const image of await new Client().listImages()) {  // GET /v1/images
 }
 ```
 
-`rootVolumeId` is kept on the instance after `create` and `connect`.
-The create response does not include it; the value is the option you
-passed until a later response names one.
+`rootVolumeId` on the instance is the disk the machine boots from. Keep it
+before `close(true)`: `Sandbox.create({ rootVolumeId })` boots it again.
 
 `await using` calls `close()` on Node 24 and later. A close error is
 swallowed, matching Python `with`, so it cannot mask the error from the
@@ -176,7 +183,10 @@ and builds:
 ```ts
 const sb = await Sandbox.create();
 try {
-  const r = await sb.run("npm ci && npm run build", 3600);
+  const r = await sb.run("npm ci && npm run build", {
+    timeout: 3600,
+    onStdout: (text) => process.stdout.write(text),   // output as it runs
+  });
   console.log(r.exitCode);
 } finally {
   await sb.close();
@@ -457,6 +467,14 @@ The Claude adapter runs a turn's actions in as few calls as its screenshots allo
 After a failed action every later block answers "Not executed".
 
 ## Changelog
+
+### 0.8.0
+
+- `createSnapshot(name, { wait: true })` resolves once the snapshot is ready to restore or to create a machine from.
+- `sb.run(script, { onStdout })`, and `onStderr`: output while the command runs.
+- `Sandbox.create({ volumes: [vol.id] })` attaches data volumes before the first boot.
+- `listMachines({ state: "running", metadata: { job: "42" } })`, and the same on `iterMachines`.
+- `Client.getMachine(id)` and `Client.getSnapshot(id)`.
 
 ### 0.7.1
 

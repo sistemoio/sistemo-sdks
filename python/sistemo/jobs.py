@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 import codecs
 import time
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Callable, Iterator
 
 from ._client import _seg
 
@@ -193,6 +193,61 @@ class Job:
 
     # ── output ──────────────────────────────────────────────────────
 
+    def _page(self, stream: str, offset: int, limit: int = _OUTPUT_PAGE) -> dict | None:
+        """One page of output, or None when the machine no longer has the job."""
+        try:
+            return self._sb._client.request(
+                "GET",
+                f"/v1/machines/{_seg(self._sb.id)}/execs/{_seg(self.id)}/output"
+                f"?stream={stream}&offset={offset}&limit={limit}",
+            )
+        except APIError as e:
+            if _unaccountable(e):
+                if self.state not in _KNOWN_OUTCOME:
+                    self._mark_lost()
+                return None
+            raise
+
+    def _follow(self, callbacks: "dict[str, Callable[[str], object] | None]") -> dict[str, str]:
+        """Give each stream's output to its callback as it appears, until both end.
+
+        Returns the whole text of the streams that had one. Both are read in turn
+        by this thread, so a quiet one never holds back the other.
+        """
+        parts: dict[str, list[str]] = {name: [] for name, call in callbacks.items() if call}
+        offsets = dict.fromkeys(parts, 0)
+        decoders = {name: codecs.getincrementaldecoder("utf-8")(errors="replace") for name in parts}
+        delay = _FIRST_RECHECK
+        while offsets:
+            quiet = True
+            for name in list(offsets):
+                page = self._page(name, offsets[name])
+                raw = base64.b64decode((page or {}).get("data") or "")
+                # ⚠ An empty page ends a stream only with eof (see stream_bytes).
+                ended = page is None or (not raw and bool(page.get("eof")))
+                piece = decoders[name].decode(raw, final=ended)
+                if piece:
+                    quiet = False
+                    parts[name].append(piece)
+                    try:
+                        callbacks[name](piece)  # type: ignore[misc]
+                    except BaseException:
+                        # Nobody has a handle on this command: do not leave it running.
+                        try:
+                            self.cancel()
+                        except Exception:
+                            pass  # the callback's own error is the one to see
+                        raise
+                if ended:
+                    del offsets[name]
+                else:
+                    offsets[name] = int((page or {}).get("next_offset") or offsets[name])
+            if offsets:
+                delay = _FIRST_RECHECK if not quiet else min(delay * 2, 0.5)
+                if quiet:
+                    time.sleep(delay)
+        return {name: "".join(p) for name, p in parts.items()}
+
     def stream_bytes(
         self,
         stream: str = "stdout",
@@ -208,18 +263,9 @@ class Job:
         offset = 0
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
-            try:
-                page = self._sb._client.request(
-                    "GET",
-                    f"/v1/machines/{_seg(self._sb.id)}/execs/{_seg(self.id)}/output"
-                    f"?stream={stream}&offset={offset}&limit={limit}",
-                )
-            except APIError as e:
-                if _unaccountable(e):
-                    if self.state not in _KNOWN_OUTCOME:
-                        self._mark_lost()
-                    return
-                raise
+            page = self._page(stream, offset, limit)
+            if page is None:
+                return
             offset = int(page.get("next_offset") or offset)
             raw = page.get("data") or ""
             data = base64.b64decode(raw) if raw else b""
@@ -268,18 +314,9 @@ class Job:
         buf = bytearray()
         offset = 0
         while True:
-            try:
-                page = self._sb._client.request(
-                    "GET",
-                    f"/v1/machines/{_seg(self._sb.id)}/execs/{_seg(self.id)}/output"
-                    f"?stream={stream}&offset={offset}&limit={_OUTPUT_PAGE}",
-                )
-            except APIError as e:
-                if _unaccountable(e):
-                    if self.state not in _KNOWN_OUTCOME:
-                        self._mark_lost()
-                    return bytes(buf)
-                raise
+            page = self._page(stream, offset)
+            if page is None:
+                return bytes(buf)
             raw = page.get("data") or ""
             data = base64.b64decode(raw) if raw else b""
             buf.extend(data)

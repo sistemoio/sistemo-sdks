@@ -6,7 +6,7 @@ import time
 import uuid
 import warnings
 from dataclasses import dataclass
-from typing import Iterator
+from typing import Callable, Iterator
 
 from ._client import _RETRY_STATUSES, Client, Page, _check_idempotency_key, _qs, _seg, retry_delay
 from .errors import (
@@ -124,6 +124,7 @@ class Sandbox:
         network: str | None = None,
         allow: list[str] | None = None,
         secrets: list[str] | None = None,
+        volumes: list[str] | None = None,
     ):
         """Create a machine.
 
@@ -134,6 +135,12 @@ class Sandbox:
 
         ``snapshot_id`` creates the machine from a snapshot's disk (a clone; the
         snapshot stays). It cannot be combined with ``root_volume_id``.
+
+        ``volumes`` attaches existing data volumes (their ids, up to 4) before the
+        first boot: the first is ``/dev/vdb``, the next ``/dev/vdc``. The machine is
+        placed where they are, so they must be detached and on one host (a 409
+        otherwise). They are already formatted: ``mkdir -p /data && mount /dev/vdb /data``.
+        They stay when the sandbox is closed; end writes with ``sync``.
 
         ``rate_limit_wait`` is how many seconds a call waits out a 429 (120 by
         default), a person's control of the desktop included. For a ``client`` you
@@ -150,6 +157,9 @@ class Sandbox:
         server sets them so HTTPS clients trust the machine's own CA.
         """
         _check_network_args(network, allow)
+        if isinstance(volumes, str):
+            # A bare string would be sent as single characters.
+            raise _InvalidArgumentTypeError('volumes must be a list of volume ids, e.g. [vol["id"]]')
         if memory_mb is None and not (snapshot_id or root_volume_id):
             # The desktop's measured floor is 2 GB (three heavy pages leave ~1.1 GB
             # free; on 1 GB, 165 MB). Every other image keeps 1 GB, which the free
@@ -182,6 +192,8 @@ class Sandbox:
             body["allow"] = list(allow)
         if secrets:
             body["secrets"] = list(secrets)
+        if volumes:
+            body["volumes"] = list(volumes)
         # Stable key for this create so client/network retries cannot double-boot.
         # ⚠ `is None`, not `or`: "" must reach the check and be refused, as in
         # Client(); `or` replaced it with a fresh key, so a create the caller
@@ -300,12 +312,19 @@ class Sandbox:
         *,
         env: dict[str, str] | None = None,
         cwd: str | None = None,
+        on_stdout: Callable[[str], object] | None = None,
+        on_stderr: Callable[[str], object] | None = None,
     ) -> ExecResult:
         """Run a shell command/script inside the sandbox and return its output.
 
         This is start + wait on a guest job (``POST /execs``). The default
         ``timeout`` is 120 seconds; the ceiling is 24 hours. A proxy between you
         and the API never holds the connection for the whole command.
+
+        ``on_stdout`` and ``on_stderr`` are called with each new piece of text while
+        the command runs (``on_stdout=print``); the result still has all of it. A
+        piece is not a line. They run in the calling thread, one at a time. If one
+        raises, the command is cancelled and the error is yours.
 
         ``env`` and ``cwd`` are sent only when set, so option-less starts still
         work on older guest agents. HTTP 5xx and dropped connections on
@@ -324,6 +343,7 @@ class Sandbox:
                 job = self.job(eid)
             except SistemoError:
                 raise e from None
+        followed = job._follow({"stdout": on_stdout, "stderr": on_stderr})
         job.wait()
         # ⚠ -1 is a placeholder for "unknown", not a real status. `lost` is what
         # carries that fact; exit_code alone cannot, because -1 is also a status
@@ -331,8 +351,8 @@ class Sandbox:
         code = -1 if job.exit_code is None else job.exit_code
         return ExecResult(
             exit_code=code,
-            stdout=job.logs("stdout"),
-            stderr=job.logs("stderr"),
+            stdout=followed["stdout"] if "stdout" in followed else job.logs("stdout"),
+            stderr=followed["stderr"] if "stderr" in followed else job.logs("stderr"),
             truncated=job.truncated,
             request_id=job.request_id,
             lost=job.lost,
@@ -521,8 +541,8 @@ class Sandbox:
         """Copy state (and a root volume id, when the API sent one) onto this instance.
 
         ⚠ A response that omits ``root_volume_id`` must not clear the one we
-        already hold. Create's response does not include it — the machine
-        payload has no such field — so the value from the create option is
+        already hold: an API from before 2026-12-19 does not send it, and
+        then the value from the create option is
         the only copy until a later response names one.
         """
         if not isinstance(rec, dict):
@@ -641,11 +661,28 @@ class Sandbox:
                 )
             time.sleep(min(poll_interval, remaining))
 
-    def create_snapshot(self, name: str) -> dict:
-        """Snapshot this machine's root volume (``POST /v1/machines/{id}/snapshots``)."""
-        return self._client.request(
+    def create_snapshot(self, name: str, *, wait: bool = False, timeout: float = 60) -> dict:
+        """Snapshot this machine's root volume (``POST /v1/machines/{id}/snapshots``).
+
+        The answer can come while the snapshot is still ``creating``. With
+        ``wait=True`` this returns once it is ``ready`` to restore or to create a
+        machine from. It raises :class:`~sistemo.errors.SistemoError` when the
+        snapshot failed, or is not ready after ``timeout`` seconds; the message
+        names the snapshot, which still exists.
+        """
+        snap = self._client.request(
             "POST", f"/v1/machines/{_seg(self.id)}/snapshots", {"name": name}
         )
+        deadline = time.monotonic() + timeout
+        while wait and snap.get("state") != "ready":
+            if snap.get("state") != "creating":
+                raise SistemoError(f"snapshot {snap.get('id')} is {snap.get('state')}, not ready")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SistemoError(f"snapshot {snap['id']} is still being created after {timeout}s")
+            time.sleep(min(0.25, remaining))
+            snap = self._client.get_snapshot(snap["id"])
+        return snap
 
     def list_snapshots(
         self, *, cursor: str | None = None, limit: int | None = None

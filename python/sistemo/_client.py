@@ -17,6 +17,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import partial
 from typing import Any, Iterator, Mapping
 
 from ._version import __version__
@@ -231,6 +232,17 @@ def _qs(path: str, **params: Any) -> str:
     if not pairs:
         return path
     return path + "?" + urllib.parse.urlencode(pairs)
+
+
+def _metadata_filter(metadata: Mapping[str, str] | None) -> list[tuple[str, str]]:
+    """``metadata[key]=value`` pairs. ⚠ The API compares text only, so a number would
+    match nothing: refused here, or an empty list would read as "no such machine"."""
+    pairs = []
+    for k, v in (metadata or {}).items():
+        if not isinstance(v, str):
+            raise InvalidArgumentError(f"a metadata filter compares text: pass {k!r} as a string (got {v!r})")
+        pairs.append((f"metadata[{k}]", v))
+    return pairs
 
 
 class _Redirects(urllib.request.HTTPRedirectHandler):
@@ -671,15 +683,44 @@ class Client:
         yield from self._iter_pages(self.list_volumes, limit=limit)
 
     def list_machines(
-        self, *, cursor: str | None = None, limit: int | None = None
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int | None = None,
+        state: str | None = None,
+        metadata: Mapping[str, str] | None = None,
     ) -> Page:
-        """List the account's machines. Same paging contract as :meth:`list_volumes`."""
-        out = self.request("GET", _qs("/v1/machines", cursor=cursor, limit=limit))
+        """List the account's machines. Same paging contract as :meth:`list_volumes`.
+
+        ``state="running"`` keeps the machines in that state. ``metadata={"job": "42"}``
+        keeps those created with all of these values, compared as text (up to 10).
+        """
+        filters = _metadata_filter(metadata)
+        path = _qs("/v1/machines", cursor=cursor, limit=limit, state=state)
+        if filters:
+            path += ("&" if "?" in path else "?") + urllib.parse.urlencode(filters)
+        out = self.request("GET", path)
         return Page(out.get("machines") or [], out.get("next_cursor"))
 
-    def iter_machines(self, *, limit: int | None = None) -> Iterator[dict]:
-        """Yield every machine, following ``next_cursor`` until the last page."""
-        yield from self._iter_pages(self.list_machines, limit=limit)
+    def get_machine(self, machine_id: str) -> dict:
+        """One machine (``GET /v1/machines/{id}``), as :meth:`list_machines` returns it.
+
+        To work with it, use ``Sandbox.connect(machine_id)`` instead.
+        """
+        return self.request("GET", f"/v1/machines/{_seg(machine_id)}")
+
+    def iter_machines(
+        self,
+        *,
+        limit: int | None = None,
+        state: str | None = None,
+        metadata: Mapping[str, str] | None = None,
+    ) -> Iterator[dict]:
+        """Yield every machine, following ``next_cursor`` until the last page.
+        ``state`` and ``metadata`` filter as in :meth:`list_machines`."""
+        yield from self._iter_pages(
+            partial(self.list_machines, state=state, metadata=metadata), limit=limit
+        )
 
     def _iter_pages(self, fetch, *, limit: int | None = None) -> Iterator[dict]:
         cursor = None
@@ -755,6 +796,10 @@ class Client:
         """List the account's snapshots. Same paging contract as :meth:`list_volumes`."""
         out = self.request("GET", _qs("/v1/snapshots", cursor=cursor, limit=limit))
         return Page(out.get("snapshots") or [], out.get("next_cursor"))
+
+    def get_snapshot(self, snapshot_id: str) -> dict:
+        """One snapshot (``GET /v1/snapshots/{id}``), as :meth:`list_snapshots` returns it."""
+        return self.request("GET", f"/v1/snapshots/{_seg(snapshot_id)}")
 
     def iter_snapshots(self, *, limit: int | None = None) -> Iterator[dict]:
         """Yield every snapshot, following ``next_cursor`` until the last page."""
