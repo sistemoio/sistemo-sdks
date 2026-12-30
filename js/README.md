@@ -94,7 +94,7 @@ Every request sends `X-Request-Id`. Quote `e.requestId` when you contact support
 On `429`, the client honours `Retry-After` (capped at 60 s) from version 0.1.3.
 From 0.3.3 every call waits out a `429` for up to `rateLimitWaitMs` (default 120 s),
 exec starts and snapshots included, because a `429` means nothing was done. A
-`Retry-After` longer than the wait left (a daily file transfer limit) throws
+`Retry-After` longer than the wait left (a daily limit) throws
 `RateLimitError` at once. Pass `rateLimitWaitMs: 0` to throw on the first `429`.
 `e.retryable` and `e.docUrl` come from the API body when it sent them.
 
@@ -158,6 +158,28 @@ for (const image of await new Client().listImages()) {  // GET /v1/images
 
 `rootVolumeId` on the instance is the disk the machine boots from. Keep it
 before `close(true)`: `Sandbox.create({ rootVolumeId })` boots it again.
+
+### On the free plan: keep a machine
+
+Without a card, machines run for a limited time each day. When it ends they are deleted with
+their disk, except the one you keep; that one is stopped, and starts again the next day. Data
+volumes always stay.
+
+```ts
+import { DailyLimitError, Sandbox } from "@sistemo/sdk";
+
+const sb = await Sandbox.create();  // deleted when the time ends: sb.ephemeral is true
+await sb.keep();                    // not any more; create({ ephemeral: false }) keeps it from the start
+
+try {
+  await (await Sandbox.connect(machineId)).boot();
+} catch (e) {
+  if (e instanceof DailyLimitError) console.log(e.detail, e.retryAfter);  // seconds until the next day (UTC)
+}
+```
+
+`(await new Client().getQuotas()).daily` has when the time ends. `keep()` does not stop `close()`,
+or the end of an `await using` block, from deleting the machine.
 
 `await using` calls `close()` on Node 24 and later. A close error is
 swallowed, matching Python `with`, so it cannot mask the error from the
@@ -467,6 +489,11 @@ The Claude adapter runs a turn's actions in as few calls as its screenshots allo
 After a failed action every later block answers "Not executed".
 
 ## Changelog
+
+### 0.9.0
+
+- Free plan: `Sandbox.create({ ephemeral: false })` and `sb.keep()` keep a machine when the daily running time ends; `sb.ephemeral` says whether it will be deleted.
+- `DailyLimitError` (a `RateLimitError`): today's running time is used. `retryAfter` is the time until the next day.
 
 ### 0.8.0
 

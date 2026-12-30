@@ -204,6 +204,12 @@ class DesktopTakenOverError(RateLimitError):
     (120 s by default). ``sb.desktop.screenshot()`` works meanwhile."""
 
 
+class DailyLimitError(RateLimitError):
+    """429 `daily_limit` — the free plan's running time for today is used, so no
+    machine can be created or started. ``retry_after`` is the seconds until it can
+    (the next day in UTC); the message has the time. Not waited out."""
+
+
 class TooManyExecsError(APIError):
     """409 `too_many_execs` — this machine already has 16 commands running.
 
@@ -362,6 +368,8 @@ def api_error(
     if status == 429:
         if code == "desktop_taken_over":
             return DesktopTakenOverError(status, detail, code, body, **kw)
+        if code == "daily_limit":
+            return DailyLimitError(status, detail, code, body, **kw)
         return RateLimitError(status, detail, code, body, **kw)
     if status == 409:
         if code == "too_many_execs":
