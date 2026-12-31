@@ -666,7 +666,7 @@ class FilesTest(unittest.TestCase):
             with self.assertRaises(sistemo.SistemoError, msg=name):
                 self.f.download_dir("/d", os.path.join(base, "a/b"))
             self.assertFalse([f for _, _, fs in os.walk(base) for f in fs], name)
-            # 0.4.1: and no directory it made either (audit run 27: an empty one stayed).
+            # 0.4.1: and no directory it made either (an empty one stayed).
             self.assertEqual(os.listdir(base), [], name)
 
     def serve_archive(self, data):

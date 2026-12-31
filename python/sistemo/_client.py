@@ -409,7 +409,7 @@ class Client:
                     raise
                 self._sleep(attempt, e)
                 attempt += 1
-            except SistemoError as e:
+            except SistemoError:
                 # connection / timeout / invalid JSON. Same safety rule as
                 # HTTP retries: a POST without Idempotency-Key must not replay.
                 if attempt >= retries or not self._retry_safe(

@@ -43,6 +43,7 @@ from .errors import (
     PreviewLimitError,
     DesktopNotRunningError,
     DesktopTakenOverError,
+    DailyLimitError,
     NoDesktopError,
     DesktopActionError,
     PublicPreviewRequiresPaymentError,
@@ -112,5 +113,6 @@ __all__ = [
     "AsyncExecUnsupportedError",
     "ExecStartUnconfirmed",
     "RateLimitError",
+    "DailyLimitError",
     "__version__",
 ]

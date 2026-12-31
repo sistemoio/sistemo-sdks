@@ -10,10 +10,10 @@ SDK you can read in one sitting is that you can also audit it.
 ## Layout
 
 ```
-python/   sistemo/{_client,sandbox,jobs,files,errors,_version}.py
-          tests/{test_sdk,test_async_exec}.py
+python/   sistemo/{_client,_upload,sandbox,jobs,files,previews,desktop,errors,_version}.py
+          tests/test_*.py
 js/       src/index.ts
-          test/{sdk,async-exec}.test.mjs
+          test/*.test.mjs
 ```
 
 `_client` / `Client` owns HTTP, auth, retries and error mapping. `Sandbox` is the

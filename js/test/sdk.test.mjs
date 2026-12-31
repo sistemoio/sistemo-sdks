@@ -538,7 +538,7 @@ describe("Client", () => {
     state.failQueue = [];
   });
 
-  // 0.3.3: a 429 is waited out on every call (run 25: snapshots, clones, exec
+  // 0.3.3: a 429 is waited out on every call (snapshots, clones, exec
   // starts, stop and secret binds threw RateLimitError under load).
   const fast = () => new Client({ apiKey: "k", baseUrl, retryBackoffMs: 5, retryMaxBackoffMs: 10 });
   const limited = (n, retryAfter = "0") =>

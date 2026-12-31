@@ -105,7 +105,7 @@ Every request sends `X-Request-Id`. Quote `e.request_id` when you contact suppor
 On `429`, the client honours `Retry-After` (capped at 60 s) from version 0.1.3.
 From 0.3.3 every call waits out a `429` for up to `rate_limit_wait` (default 120 s),
 exec starts and snapshots included, because a `429` means nothing was done. A
-`Retry-After` longer than the wait left (a daily file transfer limit) raises
+`Retry-After` longer than the wait left (a daily limit) raises
 `RateLimitError` at once. Pass `rate_limit_wait=0` to raise on the first `429`.
 `e.retryable` and `e.doc_url` come from the API body when it sent them (`None` if it did not).
 
@@ -167,6 +167,27 @@ for image in Client().list_images():     # GET /v1/images
 
 `root_volume_id` on the instance is the disk the machine boots from. Keep it
 before `close(preserve_storage=True)`: `Sandbox(root_volume_id=...)` boots it again.
+
+### On the free plan: keep a machine
+
+Without a card, machines run for a limited time each day. When it ends they are deleted with
+their disk, except the one you keep; that one is stopped, and starts again the next day. Data
+volumes always stay.
+
+```python
+from sistemo import DailyLimitError, Sandbox
+
+sb = Sandbox()                      # deleted when the time ends: sb.ephemeral is True
+sb.keep()                           # not any more; Sandbox(ephemeral=False) keeps it from the start
+
+try:
+    Sandbox.connect(machine_id).boot()
+except DailyLimitError as e:        # today's time is used
+    print(e.detail, e.retry_after)  # seconds until the next day (UTC)
+```
+
+`Client().get_quotas()["daily"]` has when the time ends. `keep()` does not stop `close()`, or the
+end of a `with` block, from deleting the machine.
 
 ## Long-running commands
 
@@ -458,6 +479,11 @@ The Claude adapter runs a turn's actions in as few calls as its screenshots allo
 After a failed action every later block answers "Not executed".
 
 ## Changelog
+
+### 0.9.0
+
+- Free plan: `Sandbox(ephemeral=False)` and `sb.keep()` keep a machine when the daily running time ends; `sb.ephemeral` says whether it will be deleted.
+- `DailyLimitError` (a `RateLimitError`): today's running time is used. `retry_after` is the time until the next day.
 
 ### 0.8.0
 

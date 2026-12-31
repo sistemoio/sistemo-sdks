@@ -333,9 +333,9 @@ class Desktop:
             if r.error:
                 raise DesktopActionError(r)
             return
-        r = self._sb.run(_open_script(url))
-        if r.exit_code != 0:
-            why = r.stderr.strip() or f"exit code {r.exit_code}"
+        ran = self._sb.run(_open_script(url))
+        if ran.exit_code != 0:
+            why = ran.stderr.strip() or f"exit code {ran.exit_code}"
             raise DesktopActionError(DesktopResult(True, 0, 0, (0, 0), 0, ActionError(0, why), None),
                                      f"the browser did not start: {why}")
 

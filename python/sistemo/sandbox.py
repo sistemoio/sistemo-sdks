@@ -125,6 +125,7 @@ class Sandbox:
         allow: list[str] | None = None,
         secrets: list[str] | None = None,
         volumes: list[str] | None = None,
+        ephemeral: bool | None = None,
     ):
         """Create a machine.
 
@@ -141,6 +142,13 @@ class Sandbox:
         placed where they are, so they must be detached and on one host (a 409
         otherwise). They are already formatted: ``mkdir -p /data && mount /dev/vdb /data``.
         They stay when the sandbox is closed; end writes with ``sync``.
+
+        ``ephemeral`` is for the free plan, whose machines run for a limited time
+        each day. ``True``, the default there, deletes the machine and its disk when
+        the time ends; data volumes stay. ``False`` keeps it: it is stopped, and can
+        be started the next day. The free plan keeps one machine
+        (:class:`~sistemo.errors.QuotaExceededError` for a second). It has no effect
+        on a paid account. See also :meth:`keep`.
 
         ``rate_limit_wait`` is how many seconds a call waits out a 429 (120 by
         default), a person's control of the desktop included. For a ``client`` you
@@ -194,6 +202,10 @@ class Sandbox:
             body["secrets"] = list(secrets)
         if volumes:
             body["volumes"] = list(volumes)
+        if ephemeral is not None:
+            if not isinstance(ephemeral, bool):
+                raise _InvalidArgumentTypeError("ephemeral must be True or False")
+            body["ephemeral"] = ephemeral
         # Stable key for this create so client/network retries cannot double-boot.
         # ⚠ `is None`, not `or`: "" must reach the check and be refused, as in
         # Client(); `or` replaced it with a fresh key, so a create the caller
@@ -226,6 +238,8 @@ class Sandbox:
         self._create_idempotency_key = key
         self.network: str = "open"
         self.allow: list[str] = []
+        #: Deleted when the free plan's daily time ends. Always False on a paid account.
+        self.ephemeral: bool = False
         self.secrets = _Secrets(self)
         self.files = Files(self)
         self.previews = Previews(self)
@@ -268,6 +282,7 @@ class Sandbox:
         self._create_idempotency_key = ""
         self.network = "open"
         self.allow = []
+        self.ephemeral = False
         self.secrets = _Secrets(self)
         self.files = Files(self)
         self.previews = Previews(self)
@@ -557,6 +572,8 @@ class Sandbox:
             self.allow = [str(h) for h in rec["allow"]]
         if isinstance(rec.get("secrets"), list):
             self.secrets._names = [str(n) for n in rec["secrets"]]
+        if isinstance(rec.get("ephemeral"), bool):
+            self.ephemeral = rec["ephemeral"]
 
     def set_network(self, network: str, allow: list[str] | None = None) -> "Sandbox":
         """Replace this machine's outbound policy
@@ -579,6 +596,23 @@ class Sandbox:
         # it on this route, and re-sending a whole-list replace is harmless.
         self._apply_machine(
             self._client.request("POST", f"/v1/machines/{_seg(self.id)}/network", body,
+                                 idempotency_key=str(uuid.uuid4()))
+        )
+        return self
+
+    def keep(self) -> "Sandbox":
+        """Keep this machine when the free plan's daily time ends
+        (``PATCH /v1/machines/{id}``).
+
+        It is then stopped instead of deleted, and :meth:`boot` starts it the next
+        day. The free plan keeps one machine:
+        :class:`~sistemo.errors.QuotaExceededError` when another is kept already.
+        ⚠ It does not stop :meth:`close`, or the end of a ``with`` block, from
+        deleting the machine.
+        """
+        # Safe to send twice, so it is retried like a create.
+        self._apply_machine(
+            self._client.request("PATCH", f"/v1/machines/{_seg(self.id)}", {"ephemeral": False},
                                  idempotency_key=str(uuid.uuid4()))
         )
         return self

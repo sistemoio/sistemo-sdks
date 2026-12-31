@@ -18,7 +18,7 @@ const DEFAULT_BASE_URL = "https://api.sistemo.io";
 // User-Agent is required: the API refuses generic library UAs with a 403.
 // Browsers ignore attempts to set User-Agent and send their own, so this is a
 // no-op there.
-const USER_AGENT = "@sistemo/sdk/0.8.0";
+const USER_AGENT = "@sistemo/sdk/0.9.0";
 
 /**
  * How long a read that answers JSON waits for its answer to START before it is
@@ -206,6 +206,13 @@ export class RateLimitError extends APIError {}
 export class DesktopTakenOverError extends RateLimitError {}
 
 /**
+ * 429 `daily_limit` — the free plan's running time for today is used, so no machine can
+ * be created or started. `retryAfter` is the seconds until it can (the next day in UTC);
+ * the message has the time. Not waited out.
+ */
+export class DailyLimitError extends RateLimitError {}
+
+/**
  * 410 — it existed and is no longer retained.
  *
  * Deliberately NOT a `NotFoundError`. Telling a caller their job never existed,
@@ -357,6 +364,7 @@ function apiError(
   if (status === 404) return new NotFoundError(status, detail, code, body, extra);
   if (status === 410) return new GoneError(status, detail, code, body, extra);
   if (status === 429 && code === "desktop_taken_over") return new DesktopTakenOverError(status, detail, code, body, extra);
+  if (status === 429 && code === "daily_limit") return new DailyLimitError(status, detail, code, body, extra);
   if (status === 429) return new RateLimitError(status, detail, code, body, extra);
   if (status === 409) {
     if (code === "too_many_execs") return new TooManyExecsError(status, detail, code, body, extra);
@@ -1083,6 +1091,13 @@ export interface SandboxOptions extends ClientOptions {
    * sandbox is closed; end writes with `sync`.
    */
   volumes?: string[];
+  /**
+   * For the free plan, whose machines run for a limited time each day. `true`, the default
+   * there, deletes the machine and its disk when the time ends; data volumes stay. `false`
+   * keeps it: it is stopped, and can be started the next day. The free plan keeps one machine
+   * (`QuotaExceededError` for a second). No effect on a paid account. See also `keep()`.
+   */
+  ephemeral?: boolean;
 }
 
 /** One row of a locked machine's egress log. */
@@ -1122,6 +1137,7 @@ type MachineRecord = {
   network?: string;
   allow?: string[];
   secrets?: string[];
+  ephemeral?: boolean;
 };
 
 /** One file, directory or link in a sandbox. */
@@ -2842,6 +2858,8 @@ export class Sandbox {
   network = "open";
   /** A locked machine's allow-list. */
   allow: string[] = [];
+  /** Deleted when the free plan's daily time ends. Always false on a paid account. */
+  ephemeral = false;
   /** Secrets bound to this machine (names). */
   readonly secrets: SandboxSecrets;
   /** Read and write files in this sandbox while it runs. */
@@ -2895,6 +2913,10 @@ export class Sandbox {
       throw new TypeError("volumes must be an array of volume ids, e.g. [vol.id]");
     }
     if (opts.volumes && opts.volumes.length) body.volumes = [...opts.volumes];
+    if (opts.ephemeral !== undefined) {
+      if (typeof opts.ephemeral !== "boolean") throw new TypeError("ephemeral must be true or false");
+      body.ephemeral = opts.ephemeral;
+    }
     const key = opts.idempotencyKey ?? newIdempotencyKey();
     const machine = await client.request<MachineRecord>(
       "POST",
@@ -3296,6 +3318,7 @@ export class Sandbox {
     if (rec?.network) this.network = String(rec.network);
     if (Array.isArray(rec?.allow)) this.allow = rec.allow.map(String);
     if (Array.isArray(rec?.secrets)) this.secrets._names = rec.secrets.map(String);
+    if (typeof rec?.ephemeral === "boolean") this.ephemeral = rec.ephemeral;
   }
 
   /**
@@ -3318,6 +3341,27 @@ export class Sandbox {
         "POST",
         `/v1/machines/${seg(this.id)}/network`,
         { network, allow: [...allow] },
+        { idempotencyKey: newIdempotencyKey() },
+      ),
+    );
+    return this;
+  }
+
+  /**
+   * Keep this machine when the free plan's daily time ends (`PATCH /v1/machines/{id}`).
+   * It is then stopped instead of deleted, and {@link boot} starts it the next day. The free
+   * plan keeps one machine: `QuotaExceededError` when another is kept already.
+   *
+   * ⚠ It does not stop {@link close}, or the end of an `await using` block, from deleting
+   * the machine.
+   */
+  async keep(): Promise<this> {
+    // Safe to send twice, so it is retried like a create.
+    this.applyMachine(
+      await this.client.request<MachineRecord>(
+        "PATCH",
+        `/v1/machines/${seg(this.id)}`,
+        { ephemeral: false },
         { idempotencyKey: newIdempotencyKey() },
       ),
     );
@@ -3509,7 +3553,7 @@ for (const [name, cls] of Object.entries({
   AsyncExecUnsupportedError, ExecStartUnconfirmed, TooManyExecsError,
   ProcessLimitError, DiskFullError, OutOfMemoryError, MachineNotRunningError,
   PublicPreviewRequiresPaymentError, PublicPreviewUnavailableError, PreviewLimitError,
-  DesktopNotRunningError, NoDesktopError, DesktopTakenOverError, DesktopActionError,
+  DesktopNotRunningError, NoDesktopError, DesktopTakenOverError, DesktopActionError, DailyLimitError,
   MachineTimeout, JobTimeout,
   FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, FileTooLargeError,
   PreconditionFailedError, FileIntegrityError, FileEncodingError, FileChangedError, TransferError, TransferCancelled,
