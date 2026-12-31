@@ -756,7 +756,7 @@ class SDKTest(unittest.TestCase):
         self.assertEqual(sum(1 for x in _MockAPI.log if x["path"] == "/v1/machines"), 1)
         _MockAPI.fail_queue = []
 
-    # --- 0.3.3: a 429 is waited out on every call (run 25: snapshots, clones,
+    # --- 0.3.3: a 429 is waited out on every call (snapshots, clones,
     # exec starts, stop and secret binds raised RateLimitError under load) ---
 
     def _fast(self) -> Client:

@@ -1,6 +1,4 @@
-# Every push and PR. Without this the repo has NO gate: `.gitlab-ci.yml` is not
-# read by GitHub, so leaving that file as the only "CI" would be a gate that
-# looks present and does nothing.
+# The tests, on every push to main and every pull request.
 name: test
 
 on:

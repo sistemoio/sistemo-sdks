@@ -172,7 +172,7 @@ class DesktopTest(unittest.TestCase):
         self.assertIn("'https://example.com/?a=1&b=$(id);rm -rf /'", seen[0])
 
     def test_open_without_a_desktop_raises_and_runs_nothing(self):
-        # Audit run 28: open() on a machine with no desktop "succeeded" (the
+        # 0.5.1: open() on a machine with no desktop "succeeded" (the
         # ready-wait swallowed the 501 and the browser was only backgrounded).
         ran = []
         self.sb.run = lambda script: ran.append(script)
