@@ -490,6 +490,10 @@ After a failed action every later block answers "Not executed".
 
 ## Changelog
 
+### Unreleased
+
+- Calls that are safe to repeat are also repeated when the network in front of the API loses the connection (HTTP 520 to 524): a file part, a read, a delete, a create. A command is never started twice.
+
 ### 0.9.0
 
 - Free plan: `Sandbox.create({ ephemeral: false })` and `sb.keep()` keep a machine when the daily running time ends; `sb.ephemeral` says whether it will be deleted.

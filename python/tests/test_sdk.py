@@ -725,6 +725,26 @@ class SDKTest(unittest.TestCase):
         # 2 failures + 1 success
         self.assertEqual(sum(1 for x in _MockAPI.log if x["path"] == "/v1/volumes"), 3)
 
+    def test_a_lost_connection_in_front_of_the_api_is_retried(self) -> None:
+        """520 to 524: an HTML page, not the API's answer. Its Retry-After of a minute is not waited."""
+        for status in (520, 521, 522, 523, 524):
+            _MockAPI.log = []
+            _MockAPI.fail_queue = [{"status": status, "body": {}, "headers": {"Retry-After": "60"}}]
+            began = time.monotonic()
+            Client(api_key="k", base_url=self.base, max_retries=2, retry_backoff=0.01).list_volumes()
+            self.assertEqual(sum(1 for x in _MockAPI.log if x["path"] == "/v1/volumes"), 2, status)
+            self.assertLess(time.monotonic() - began, 5)
+
+    def test_a_command_is_not_started_again_after_a_520(self) -> None:
+        # It may have started: looking the job up by its id is safe, a second start is not.
+        sb = Sandbox(client=self._fast())
+        _MockAPI.fail_queue = [{"status": 520, "body": {}}]
+        try:
+            sb.start("echo hi")
+        except SistemoError:
+            pass
+        self.assertEqual(self._sent("POST", "/execs"), 1)
+
     def test_a_burst_of_429s_is_waited_out_not_counted_as_retries(self) -> None:
         """10-way creates against the 1/s machine bucket need more than
         3 tries. 429s wait (Retry-After) for up to rate_limit_wait seconds."""

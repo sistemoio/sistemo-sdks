@@ -493,6 +493,17 @@ describe("Client", () => {
     await assert.rejects(() => c.request("GET", "/x"), RateLimitError);
   });
 
+  it("retries a lost connection in front of the API (520 to 524), without waiting its minute", async () => {
+    for (const status of [520, 521, 522, 523, 524]) {
+      state.log = [];
+      state.failQueue = [{ status, body: {}, headers: { "Retry-After": "60" } }];
+      const began = Date.now();
+      await new Client({ apiKey: "k", baseUrl, maxRetries: 2, retryBackoffMs: 5 }).listVolumes();
+      assert.equal(state.log.filter((l) => l.path === "/v1/volumes").length, 2, String(status));
+      assert.ok(Date.now() - began < 5000);
+    }
+  });
+
   it("retries GET on 503 then succeeds", async () => {
     const c = new Client({ apiKey: "k", baseUrl, maxRetries: 2, retryBackoffMs: 5 });
     state.failQueue = [

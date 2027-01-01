@@ -102,8 +102,9 @@ DEFAULT_BASE_URL = "https://api.sistemo.io"
 # (``Python-urllib/x.y``) is refused by the API (403).
 USER_AGENT = f"sistemo-python/{__version__}"
 
-# Transient HTTP statuses worth retrying (with care — see request()).
-_RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+# Transient HTTP statuses worth retrying (with care — see request()). 520 to 524 are the
+# network in front of the API: it lost its connection, or got no answer in time.
+_RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
 
 
 class Page(list):

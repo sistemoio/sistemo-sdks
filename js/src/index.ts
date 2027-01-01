@@ -45,7 +45,8 @@ const OUTPUT_PAGE = 1 << 20;
  */
 export const startLookup = { ms: 3000, intervalMs: 200 };
 
-const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+// 520 to 524 are the network in front of the API: it lost its connection, or got no answer in time.
+const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
 
 export class SistemoError extends Error {}
 
